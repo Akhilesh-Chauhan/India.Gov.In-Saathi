@@ -1,0 +1,896 @@
+{
+ "beneficiaryState": {
+  "label": "State",
+  "entries": [
+   {
+    "label": "All",
+    "count": 751
+   },
+   {
+    "label": "Gujarat",
+    "count": 643
+   },
+   {
+    "label": "Uttarakhand",
+    "count": 447
+   },
+   {
+    "label": "Rajasthan",
+    "count": 378
+   },
+   {
+    "label": "Madhya Pradesh",
+    "count": 309
+   },
+   {
+    "label": "Goa",
+    "count": 293
+   },
+   {
+    "label": "Puducherry",
+    "count": 272
+   },
+   {
+    "label": "Haryana",
+    "count": 249
+   },
+   {
+    "label": "Tamil Nadu",
+    "count": 240
+   },
+   {
+    "label": "Chhattisgarh",
+    "count": 127
+   },
+   {
+    "label": "Bihar",
+    "count": 126
+   },
+   {
+    "label": "Odisha",
+    "count": 124
+   },
+   {
+    "label": "West Bengal",
+    "count": 115
+   },
+   {
+    "label": "Himachal Pradesh",
+    "count": 111
+   },
+   {
+    "label": "Meghalaya",
+    "count": 102
+   },
+   {
+    "label": "Jharkhand",
+    "count": 97
+   },
+   {
+    "label": "Assam",
+    "count": 88
+   },
+   {
+    "label": "Kerala",
+    "count": 87
+   },
+   {
+    "label": "Maharashtra",
+    "count": 85
+   },
+   {
+    "label": "Dadra & Nagar Haveli and Daman & Diu",
+    "count": 62
+   },
+   {
+    "label": "Karnataka",
+    "count": 60
+   },
+   {
+    "label": "Andhra Pradesh",
+    "count": 55
+   },
+   {
+    "label": "Delhi",
+    "count": 55
+   },
+   {
+    "label": "Arunachal Pradesh",
+    "count": 50
+   },
+   {
+    "label": "Uttar Pradesh",
+    "count": 48
+   },
+   {
+    "label": "Jammu and Kashmir",
+    "count": 47
+   },
+   {
+    "label": "Tripura",
+    "count": 44
+   },
+   {
+    "label": "Punjab",
+    "count": 41
+   },
+   {
+    "label": "Mizoram",
+    "count": 40
+   },
+   {
+    "label": "Manipur",
+    "count": 34
+   },
+   {
+    "label": "Nagaland",
+    "count": 31
+   },
+   {
+    "label": "Sikkim",
+    "count": 29
+   },
+   {
+    "label": "Telangana",
+    "count": 23
+   },
+   {
+    "label": "Chandigarh",
+    "count": 21
+   },
+   {
+    "label": "Andaman and Nicobar Islands",
+    "count": 19
+   },
+   {
+    "label": "Ladakh",
+    "count": 12
+   }
+  ]
+ },
+ "schemeCategory": {
+  "label": "Scheme Category",
+  "entries": [
+   {
+    "label": "Social welfare & Empowerment",
+    "count": 1556
+   },
+   {
+    "label": "Education & Learning",
+    "count": 1209
+   },
+   {
+    "label": "Agriculture,Rural & Environment",
+    "count": 989
+   },
+   {
+    "label": "Business & Entrepreneurship",
+    "count": 834
+   },
+   {
+    "label": "Women and Child",
+    "count": 484
+   },
+   {
+    "label": "Skills & Employment",
+    "count": 412
+   },
+   {
+    "label": "Banking,Financial Services and Insurance",
+    "count": 357
+   },
+   {
+    "label": "Sports & Culture",
+    "count": 316
+   },
+   {
+    "label": "Health & Wellness",
+    "count": 298
+   },
+   {
+    "label": "Science, IT & Communications",
+    "count": 148
+   },
+   {
+    "label": "Housing & Shelter",
+    "count": 146
+   },
+   {
+    "label": "Transport & Infrastructure",
+    "count": 145
+   },
+   {
+    "label": "Travel & Tourism",
+    "count": 104
+   },
+   {
+    "label": "Utility & Sanitation",
+    "count": 62
+   },
+   {
+    "label": "Public Safety,Law & Justice",
+    "count": 35
+   }
+  ]
+ },
+ "gender": {
+  "label": "Gender",
+  "entries": [
+   {
+    "label": "All",
+    "count": 4377
+   },
+   {
+    "label": "Female",
+    "count": 831
+   },
+   {
+    "label": "Male",
+    "count": 358
+   },
+   {
+    "label": "Transgender",
+    "count": 32
+   }
+  ]
+ },
+ "age": {
+  "label": "Age",
+  "entries": []
+ },
+ "age-general": {
+  "label": "Age",
+  "entries": [
+   {
+    "label": 0,
+    "count": 747
+   },
+   {
+    "label": 10,
+    "count": 4245
+   },
+   {
+    "label": 20,
+    "count": 4247
+   },
+   {
+    "label": 30,
+    "count": 4138
+   },
+   {
+    "label": 40,
+    "count": 3962
+   },
+   {
+    "label": 50,
+    "count": 3687
+   },
+   {
+    "label": 60,
+    "count": 3417
+   },
+   {
+    "label": 70,
+    "count": 2240
+   },
+   {
+    "label": 80,
+    "count": 2150
+   },
+   {
+    "label": 90,
+    "count": 2098
+   },
+   {
+    "label": 100,
+    "count": 1965
+   },
+   {
+    "label": 110,
+    "count": 1
+   }
+  ]
+ },
+ "caste": {
+  "label": "Caste",
+  "entries": [
+   {
+    "label": "All",
+    "count": 4399
+   },
+   {
+    "label": "Scheduled Caste (SC)",
+    "count": 416
+   },
+   {
+    "label": "Scheduled Tribe (ST)",
+    "count": 399
+   },
+   {
+    "label": "Other Backward Class (OBC)",
+    "count": 204
+   },
+   {
+    "label": "General",
+    "count": 79
+   },
+   {
+    "label": "Particularly Vulnerable Tribal Group (PVTG)",
+    "count": 42
+   },
+   {
+    "label": "De-Notified, Nomadic, and Semi-Nomadic (DNT) communities",
+    "count": 16
+   }
+  ]
+ },
+ "nodalMinistryName": {
+  "label": "Ministry Name",
+  "entries": [
+   {
+    "label": "Ministry Of Social Justice and Empowerment",
+    "count": 102
+   },
+   {
+    "label": "Ministry of Education",
+    "count": 86
+   },
+   {
+    "label": "Ministry Of Science And Technology",
+    "count": 76
+   },
+   {
+    "label": "Ministry Of Commerce And Industry",
+    "count": 67
+   },
+   {
+    "label": "Ministry Of Agriculture and Farmers Welfare",
+    "count": 48
+   },
+   {
+    "label": "Ministry Of Micro, Small and Medium Enterprises",
+    "count": 31
+   },
+   {
+    "label": "Ministry Of Culture",
+    "count": 25
+   },
+   {
+    "label": "Ministry Of Textiles",
+    "count": 25
+   },
+   {
+    "label": "Ministry of Electronics and Information Technology",
+    "count": 24
+   },
+   {
+    "label": "Ministry Of Youth Affairs & Sports",
+    "count": 23
+   },
+   {
+    "label": "Ministry Of Home Affairs",
+    "count": 19
+   },
+   {
+    "label": "Ministry Of Finance",
+    "count": 18
+   },
+   {
+    "label": "Ministry Of Defence",
+    "count": 15
+   },
+   {
+    "label": "Ministry Of Health & Family Welfare",
+    "count": 15
+   },
+   {
+    "label": "Ministry of Fisheries,Animal Husbandry and Dairying",
+    "count": 14
+   },
+   {
+    "label": "Ministry Of Minority Affairs",
+    "count": 12
+   },
+   {
+    "label": "Ministry Of Communication",
+    "count": 11
+   },
+   {
+    "label": "Ministry Of Rural Development",
+    "count": 11
+   },
+   {
+    "label": "Ministry Of Skill Development And Entrepreneurship",
+    "count": 11
+   },
+   {
+    "label": "Ministry Of Ayush",
+    "count": 10
+   },
+   {
+    "label": "Ministry Of Chemicals And Fertilizers",
+    "count": 10
+   },
+   {
+    "label": "Ministry Of Labour and Employment",
+    "count": 10
+   },
+   {
+    "label": "Ministry Of Tribal Affairs",
+    "count": 10
+   },
+   {
+    "label": "Ministry Of New and Renewable Energy",
+    "count": 8
+   },
+   {
+    "label": "Ministry Of Tourism",
+    "count": 7
+   },
+   {
+    "label": "Ministry of Women and Child Development",
+    "count": 7
+   },
+   {
+    "label": "Ministry Of Jal Shakti",
+    "count": 6
+   },
+   {
+    "label": "Ministry Of External Affairs",
+    "count": 5
+   },
+   {
+    "label": "Ministry Of Housing & Urban Affairs",
+    "count": 5
+   },
+   {
+    "label": "Ministry Of Law and Justice",
+    "count": 5
+   },
+   {
+    "label": "Ministry Of Personnel, Public Grievances And Pensions",
+    "count": 5
+   },
+   {
+    "label": "Ministry of Ports,Shipping and Waterways",
+    "count": 5
+   },
+   {
+    "label": "Ministry Of Environment,forests and climate change",
+    "count": 4
+   },
+   {
+    "label": "Ministry Of Steel",
+    "count": 4
+   },
+   {
+    "label": "Ministry of Heavy Industries",
+    "count": 4
+   },
+   {
+    "label": "PMO",
+    "count": 4
+   },
+   {
+    "label": "Ministry Of Petroleum and Natural Gas",
+    "count": 3
+   },
+   {
+    "label": "Ministry Of Statistics and Programme Implementation",
+    "count": 3
+   },
+   {
+    "label": "Ministry of Corporate Affairs",
+    "count": 3
+   },
+   {
+    "label": "Ministry of Food Processing Industries",
+    "count": 3
+   },
+   {
+    "label": "Comptroller And Auditor General Of India",
+    "count": 2
+   },
+   {
+    "label": "Ministry Of Consumer Affairs, Food And Public Distribution",
+    "count": 2
+   },
+   {
+    "label": "Ministry Of Panchayati Raj",
+    "count": 2
+   },
+   {
+    "label": "Ministry Of Road Transport & Highways",
+    "count": 2
+   },
+   {
+    "label": "Ministry Of Water Resources,River Development & Ganga Rejuvenation",
+    "count": 2
+   },
+   {
+    "label": "The Lokpal of India",
+    "count": 2
+   },
+   {
+    "label": "Ministry Of Development Of North Eastern Region",
+    "count": 1
+   },
+   {
+    "label": "Ministry Of Earth Sciences",
+    "count": 1
+   },
+   {
+    "label": "Ministry Of Information And Broadcasting",
+    "count": 1
+   },
+   {
+    "label": "Ministry Of Mines",
+    "count": 1
+   },
+   {
+    "label": "Ministry Of Power",
+    "count": 1
+   },
+   {
+    "label": "Ministry Of Railways",
+    "count": 1
+   },
+   {
+    "label": "NITI Aayog (National Institution for Transforming India)",
+    "count": 1
+   }
+  ]
+ },
+ "level": {
+  "label": "Level",
+  "entries": [
+   {
+    "label": "State",
+    "count": 4477
+   },
+   {
+    "label": "Central",
+    "count": 773
+   }
+  ]
+ },
+ "residence": {
+  "label": "Residence",
+  "entries": [
+   {
+    "label": "Both",
+    "count": 4997
+   },
+   {
+    "label": "Rural",
+    "count": 221
+   },
+   {
+    "label": "Urban",
+    "count": 42
+   }
+  ]
+ },
+ "minority": {
+  "label": "Minority",
+  "entries": [
+   {
+    "label": "No",
+    "count": 5174
+   },
+   {
+    "label": "Yes",
+    "count": 76
+   }
+  ]
+ },
+ "disability": {
+  "label": "Differently Abled",
+  "entries": [
+   {
+    "label": "No",
+    "count": 4930
+   },
+   {
+    "label": "Yes",
+    "count": 320
+   }
+  ]
+ },
+ "benefitTypes": {
+  "label": "Benefit Type",
+  "entries": [
+   {
+    "label": "Cash",
+    "count": 3620
+   },
+   {
+    "label": "In Kind",
+    "count": 925
+   },
+   {
+    "label": "Composite",
+    "count": 705
+   }
+  ]
+ },
+ "dbtScheme": {
+  "label": "DBT Scheme",
+  "entries": [
+   {
+    "label": "No",
+    "count": 4718
+   },
+   {
+    "label": "Yes",
+    "count": 532
+   }
+  ]
+ },
+ "maritalStatus": {
+  "label": "Marital Status",
+  "entries": [
+   {
+    "label": "All",
+    "count": 4940
+   },
+   {
+    "label": "Never Married",
+    "count": 144
+   },
+   {
+    "label": "Widowed",
+    "count": 111
+   },
+   {
+    "label": "Married",
+    "count": 93
+   },
+   {
+    "label": "Divorced",
+    "count": 48
+   },
+   {
+    "label": "Separated",
+    "count": 47
+   }
+  ]
+ },
+ "disabilityPercentage": {
+  "label": "Disability Percentage",
+  "entries": [
+   {
+    "label": 0,
+    "count": 24
+   },
+   {
+    "label": 10,
+    "count": 28
+   },
+   {
+    "label": 20,
+    "count": 33
+   },
+   {
+    "label": 30,
+    "count": 33
+   },
+   {
+    "label": 40,
+    "count": 187
+   },
+   {
+    "label": 50,
+    "count": 191
+   },
+   {
+    "label": 60,
+    "count": 197
+   },
+   {
+    "label": 70,
+    "count": 202
+   },
+   {
+    "label": 80,
+    "count": 215
+   },
+   {
+    "label": 90,
+    "count": 215
+   },
+   {
+    "label": 100,
+    "count": 224
+   }
+  ]
+ },
+ "isBpl": {
+  "label": "Below Poverty Line",
+  "entries": [
+   {
+    "label": "No",
+    "count": 5062
+   },
+   {
+    "label": "Yes",
+    "count": 188
+   }
+  ]
+ },
+ "isEconomicDistress": {
+  "label": "Economic Distress",
+  "entries": [
+   {
+    "label": "No",
+    "count": 5203
+   },
+   {
+    "label": "Yes",
+    "count": 47
+   }
+  ]
+ },
+ "isGovEmployee": {
+  "label": "Government Employee",
+  "entries": [
+   {
+    "label": "No",
+    "count": 5233
+   },
+   {
+    "label": "Yes",
+    "count": 17
+   }
+  ]
+ },
+ "employmentStatus": {
+  "label": "Employment Status",
+  "entries": [
+   {
+    "label": "All",
+    "count": 4041
+   },
+   {
+    "label": "Employed",
+    "count": 591
+   },
+   {
+    "label": "Self-Employed/ Entrepreneur",
+    "count": 446
+   },
+   {
+    "label": "Unemployed",
+    "count": 172
+   }
+  ]
+ },
+ "isStudent": {
+  "label": "Student",
+  "entries": [
+   {
+    "label": "No",
+    "count": 4847
+   },
+   {
+    "label": "Yes",
+    "count": 403
+   }
+  ]
+ },
+ "occupation": {
+  "label": "Occupation",
+  "entries": [
+   {
+    "label": "All",
+    "count": 424
+   },
+   {
+    "label": "Farmer",
+    "count": 408
+   },
+   {
+    "label": "Construction Worker",
+    "count": 285
+   },
+   {
+    "label": "Unorganized Worker",
+    "count": 195
+   },
+   {
+    "label": "Fishermen",
+    "count": 116
+   },
+   {
+    "label": "Artists",
+    "count": 94
+   },
+   {
+    "label": "Artisans, Spinners & Weavers",
+    "count": 82
+   },
+   {
+    "label": "Student",
+    "count": 65
+   },
+   {
+    "label": "Organized Worker",
+    "count": 40
+   },
+   {
+    "label": "Sportsperson",
+    "count": 38
+   },
+   {
+    "label": "Ex Servicemen",
+    "count": 30
+   },
+   {
+    "label": "Journalist",
+    "count": 25
+   },
+   {
+    "label": "Dairy Farmer",
+    "count": 21
+   },
+   {
+    "label": "Safai Karamchari",
+    "count": 19
+   },
+   {
+    "label": "Teacher / Faculty",
+    "count": 15
+   },
+   {
+    "label": "Coir Worker",
+    "count": 7
+   },
+   {
+    "label": "Street Vendor",
+    "count": 3
+   },
+   {
+    "label": "Health Worker",
+    "count": 2
+   },
+   {
+    "label": "Khadi Artisan",
+    "count": 2
+   },
+   {
+    "label": "Lawyer / Law Graduate / Advocate",
+    "count": 2
+   }
+  ]
+ },
+ "applicationMode": {
+  "label": "Application Mode",
+  "entries": [
+   {
+    "label": "Offline",
+    "count": 3012
+   },
+   {
+    "label": "Online",
+    "count": 2538
+   },
+   {
+    "label": "Online - via CSC",
+    "count": 224
+   }
+  ]
+ },
+ "schemeType": {
+  "label": "Scheme Type",
+  "entries": [
+   {
+    "label": "Central Sector Scheme",
+    "count": 579
+   },
+   {
+    "label": "Centrally Sponsored Scheme",
+    "count": 164
+   }
+  ]
+ }
+}

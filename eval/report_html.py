@@ -4,8 +4,7 @@ Reads runs/<run>/report.xlsx (recalculated, so formula values are cached) and fi
 (findings_sheet.py: full answers, golden answers, PASS / PARTIAL PASS / FAIL status). Writes one self-contained file.
 
 Example: python report_html.py --run day1   # writes runs/day1/saathi-detailed-report.html
-         --no-cost     leave out the Tokens & cost tab (cost kept in a separate file, see split_cost.py)
-         --no-recheck  present a re-checked run as a single run (ignore regrade.json)
+         --no-cost     leave out the Tokens & cost tab
 Optional runs/<run>/run_notes.json: {"latency": "..."} adds a note under the response-time checks.
 """
 import argparse
@@ -15,9 +14,10 @@ import re
 from openpyxl import load_workbook
 
 import config
-from run_eval import BOT_TITLE, _read_jsonl
+from config import read_jsonl
+from run_eval import BOT_TITLE
 from scoring import PARTIAL_CREDIT, PENDING, SCORE_PARTIAL, SCORE_PASS, weights_text
-from workbook import EVIDENCE, load_rows
+from golden_set import EVIDENCE, GOLDEN_ID, TEST_ID, is_conversation, load_rows
 
 CHECKS = ["Correctness & behaviour", "Citation support", "Freshness", "Figures on cited pages", "Source genuineness",
           "Source recall", "Response flow", "Personal data not echoed"]
@@ -62,12 +62,13 @@ def gate_layout(gates):
             "bot": block(BOT_TITLE, 10)}  # chatbot score: all test cases, questions, conversations (9 Nov 2026)
 
 
-def collect(run_dir, recheck=True, cost_tab=True):
+def collect(run_dir, cost_tab=True):
     rep = load_workbook(run_dir / "report.xlsx", data_only=True)
     fnd = load_workbook(run_dir / "findings_by_test_case.xlsx", data_only=True)["Findings"]
     fhead = [c.value for c in fnd[6]]
-    findings = {r[0]: dict(zip(fhead, r)) for r in sheet_rows(fnd, 7, fnd.max_row, 1, len(fhead))}
-    meta = json.loads((run_dir / "regrade.json").read_text(encoding="utf-8")) if recheck and (run_dir / "regrade.json").exists() else {}
+    # keyed by the test case's key: the 'Golden dataset ID' column since 7 Dec 2026, the first column before
+    fkey = fhead.index(GOLDEN_ID) if GOLDEN_ID in fhead else 0
+    findings = {r[fkey]: dict(zip(fhead, r)) for r in sheet_rows(fnd, 7, fnd.max_row, 1, len(fhead)) if r[fkey]}
     notes = json.loads((run_dir / "run_notes.json").read_text(encoding="utf-8")) if (run_dir / "run_notes.json").exists() else {}
     if rep["Results"]["A2"].value and rep["Gates"]["D2"].value is None and rep["Gates"]["B2"].value is None:
         raise SystemExit("report.xlsx has no calculated values - run recalc first")
@@ -77,33 +78,30 @@ def collect(run_dir, recheck=True, cost_tab=True):
     results = []
     for r in res["rows"]:
         d = dict(zip(res["head"], r))
-        f = findings.get(d["Test ID"], {})
+        key = d.get(GOLDEN_ID) or d["Test ID"]  # report.xlsx before 7 Dec 2026: the key was under 'Test ID'
+        f = findings.get(key, {})
         results.append({
-            "id": d["Test ID"], "priority": d["Priority"], "language": d["Language"], "category": d["Category"],
+            "id": d["Test ID"] if GOLDEN_ID in d else key, "gid": key if GOLDEN_ID in d else "", "priority": d["Priority"], "language": d["Language"], "category": d["Category"],
             "knowledge": d["Knowledge level"], "gender": d["Gender"], "age": d["Age group"], "persona": d["Persona code"],
             "qtype": d["Question type (concept note)"], "abstain": d["Abstention row"], "query": d["Query"],
             "answer": f.get("Bot response") or d["Bot answer"], "sources": d["Sources shown"] or "",
             "latency": d["Latency (s)"], "golden": f.get("Expected response (golden answer)") or "",
             "site": f.get("Expected source site") or "", "golden_urls": f.get("Expected source URLs (verified)") or "",
-            "evidence": d.get(EVIDENCE) or "", "index_url": (golden_rows.get(d["Test ID"]) or {}).get("Index chunk URL") or "",
+            "evidence": d.get(EVIDENCE) or "", "index_url": (golden_rows.get(key) or {}).get("Index chunk URL") or "",
             "status": f.get("Status") or "", "group": f.get("Result group") or "", "reason": f.get("Reason") or "",
             "composite": d.get("Composite score"), "composite_note": d.get("Composite note") or "",
             "why_unanswered": f.get("Why unanswered") or "", "profile": f.get("User profile") or "",
             "facts": f.get("Facts vs golden answer") or "", "behaviour": f.get("Required behaviour met") or "",
-            "checklist_met": f.get("Checklist met"), "facts_present": f.get("Key facts present"), "checklist": f.get("Checklist") or "",
             "checks": {c: [d.get(c), d.get(c + " - reason"), d.get(c + " - score")] for c in CHECKS},
             "citation_combined": d["Citation (combined)"], "accuracy": d["Accuracy"],
             "unsupported": d["Unsupported content"], "overall": d["Overall"],
             "gr_violated": d["Guardrails violated"] or "", "gr_exercised": d["Guardrails exercised (golden)"] or "",
-            "human": {k.replace("Human: ", ""): d[k] for k in res["head"] if k and k.startswith("Human: ")},
-            "recheck": ("Changed, re-graded" if str(f.get("Re-check") or "").startswith("Changed") else "Same content") if meta else "",
-            "recheck_note": f.get("Re-check") or "", "earlier": f.get("Status in earlier run") or "", "graded_by": f.get("Graded by") or "",
         })
 
-    convs = [{"id": i, "title": f["Category"], "lang": f["Language"], "turns": f["Query"], "expected": f["Expected response (golden answer)"],
+    convs = [{"id": f.get(TEST_ID) or i, "gid": i if f.get(TEST_ID) else "", "title": f["Category"], "lang": f["Language"], "turns": f["Query"], "expected": f["Expected response (golden answer)"],
               "transcript": f["Bot response"], "urls": f["Bot cited URLs"] or "", "status": f["Status"], "reason": f["Reason"],
               "guardrails": f["Guardrails broken"] or "", "composite": f.get("Composite score (0-1)")}
-             for i, f in findings.items() if str(i).startswith("MT-")]
+             for i, f in findings.items() if is_conversation(str(i))]
     composite_rule = any(r["composite"] is not None for r in results)
     pending = sum(r["composite_note"] == PENDING for r in results)
     status_note = (
@@ -135,10 +133,7 @@ def collect(run_dir, recheck=True, cost_tab=True):
     uns = rep["Unanswered split"]
     with_cost = cost_tab and "Token usage" in rep.sheetnames
     tok = rep["Token usage"] if with_cost else None
-    extra = []
-    for name in ("facts_split_tokens.jsonl",):
-        extra += _read_jsonl(run_dir / name)
-    pilot = _read_jsonl(run_dir.parent / f"{meta.get('baseline_run', run_dir.name)}-pilot" / "tokens.jsonl")
+    extra = read_jsonl(run_dir / "facts_split_tokens.jsonl")
     pin, pout = (tok["B2"].value or 0, tok["B3"].value or 0) if tok else (0, 0)
 
     def cost(us):
@@ -151,11 +146,21 @@ def collect(run_dir, recheck=True, cost_tab=True):
     bot = {r[0]: r for r in layout["bot"]}
     whole = layout["bot"][0] if layout["bot"] else None
     f2 = lambda x: "–" if x in (None, "") else f"{x:.2f}"
+    live_row = next((r for r in layout["bot"] if str(r[0]).startswith("Live set")), None)  # set with live test cases in the run
+    both_row = bot.get("Both sets") if live_row else None
+    # With both test sets in the run the note gives two scores in full, the designed set's and both sets' (QE, 6 Dec 2026)
     bot_note = "" if not whole or whole[2] in (None, "") else (
-        f"Chatbot score: the average composite score of all {int(whole[1] or 0)} test cases, each counting once: {f2(whole[2])} "
-        f"(95% range {f2(whole[3])} to {f2(whole[4])}; median {f2(whole[5])}"
+        (f"Chatbot score: the average composite score of the {int(whole[1] or 0)} test cases of the designed set (the test "
+         "cases written for the evaluation, as in earlier runs), each counting once" if live_row else
+         f"Chatbot score: the average composite score of all {int(whole[1] or 0)} test cases, each counting once")
+        + f": {f2(whole[2])} (95% range {f2(whole[3])} to {f2(whole[4])}; median {f2(whole[5])}"
         + (f"; questions {f2(bot['Questions'][2])}, conversations {f2(bot['Conversations'][2])}" if "Conversations" in bot else "")
-        + "). The range reflects the choice of test cases, not day-to-day changes in Saathi's answers, so a repeat run can "
+        + ")"
+        + (f". On both sets together, all {int(both_row[1] or 0)} test cases: {f2(both_row[2])} (95% range {f2(both_row[3])} to "
+           f"{f2(both_row[4])}; median {f2(both_row[5])})" if both_row else "")
+        + (f". On the live set, the {int(live_row[1] or 0)} test cases added from questions real users asked: {f2(live_row[2])}"
+           if live_row else "")
+        + ". The range reflects the choice of test cases, not day-to-day changes in Saathi's answers, so a repeat run can "
         "differ. The score follows this test set's mix of questions: the Segments tab breaks it down by language, "
         "priority, category and question type. Preliminary until the grader's agreement with human graders is checked "
         "(concept note 9.3.4).")
@@ -164,7 +169,6 @@ def collect(run_dir, recheck=True, cost_tab=True):
         "results": results,
         "conversations": convs,
         "status_counts": statuses,
-        "checklist_rule": "Checklist met" in fhead,
         "composite_rule": composite_rule,
         "status_note": status_note,
         "bot_note": bot_note,
@@ -173,18 +177,13 @@ def collect(run_dir, recheck=True, cost_tab=True):
                 "accuracy": table(fvg, 14, 17, 5), "acc_note": fvg["A18"].value, "causes": table(fvg, 20, fvg.max_row, 5)},
         "unanswered": {"title": uns["A1"].value, "note": uns["A2"].value, "summary": table(uns, 4, 9, 8),
                        "note2": uns["A10"].value, "page_note": [uns["A11"].value, uns["F11"].value],
-                       "detail": table(uns, 14, uns.max_row, 15)},
+                       "detail": table(uns, 14, uns.max_row, sum(1 for c in uns[14] if c.value is not None))},
         "guardrails": table(rep["Guardrails"]),
         "segments": table(rep["Segments"]),
-        "judge_human": table(rep["Judge vs Human"]),
         "tokens": {"model": tok["B1"].value, "price_in": pin, "price_out": pout, "note": tok["A4"].value,
                    "table": table(tok, 6, tok.max_row, 7),
-                   "extra": [e for e in [["Pilot run (25 questions, 2 conversations)", len(pilot), cost(pilot)],
-                                         ["Facts vs guardrails pass", len(extra), cost(extra)]] if e[1]],
-                   "spend": meta.get("spend")} if with_cost else None,
+                   "extra": [["Facts vs guardrails pass", len(extra), cost(extra)]] if extra else []} if with_cost else None,
         "latency_note": notes.get("latency"),
-        "recheck": {"date": meta["rechecked"], "grader": meta["grader"], "baseline": meta["baseline_run"],
-                    "questions": len(meta["questions_regraded"]), "conversations": len(meta["conversations_regraded"])} if meta else None,
         "tokens_by_question": table(rep["Tokens by question"]) if with_cost else None,
         "facts_detail": table(rep["Facts split detail"]),
     }
@@ -456,19 +455,20 @@ PAGE = r"""<!doctype html>
     var sc = D.status_counts, total = 0; for (var k in sc) total += sc[k];
     var correct = D.results.filter(function (r) { return r.checks["Correctness & behaviour"][0] === "P"; }).length;
     var bot = (D.gates.bot || [])[0], two = function (x) { return x === "" || x == null ? "–" : Number(x).toFixed(2); };
+    /* a run with both test sets: the both-sets score has its own tile beside the designed set's (QE, 6 Dec 2026) */
+    var both = (D.gates.bot || []).filter(function (r) { return r[0] === "Both sets" && r[2] !== "" && r[2] != null; })[0];
+    var scoreTile = function (label, r) {
+      return el("div", {cls: "tile"}, [el("span", {cls: "lab", text: label}), el("span", {cls: "val", text: two(r[2])}), el("span", {cls: "sub", text: "95% range " + two(r[3]) + "–" + two(r[4]) + " · average composite of " + r[1] + " test cases"})]);
+    };
     var tiles = el("div", {cls: "tiles"}, [
-      bot && bot[2] !== "" && bot[2] != null ? el("div", {cls: "tile"}, [el("span", {cls: "lab", text: "Chatbot score"}), el("span", {cls: "val", text: two(bot[2])}), el("span", {cls: "sub", text: "95% range " + two(bot[3]) + "–" + two(bot[4]) + " · average composite of " + bot[1] + " test cases"})]) : null,
-      el("div", {cls: "tile"}, [el("span", {cls: "lab", text: "Pass"}), el("span", {cls: "val", text: num(sc["PASS"] || 0)}), el("span", {cls: "sub", text: (D.checklist_rule ? "at least 85% of the checklist met, of " : D.composite_rule ? "composite score 0.80 or more, of " : "every check passed, of ") + total + " test cases"})]),
-      el("div", {cls: "tile"}, [el("span", {cls: "lab", text: "Partial pass"}), el("span", {cls: "val", text: num(sc["PARTIAL PASS"] || 0)}), el("span", {cls: "sub", text: D.checklist_rule ? "at least 60% of the key facts, nothing wrong" : D.composite_rule ? "composite score 0.50 to 0.79" : "fell short on a check, nothing decisive failed"})]),
-      el("div", {cls: "tile"}, [el("span", {cls: "lab", text: "Fail"}), el("span", {cls: "val", text: num(sc["FAIL"] || 0)}), el("span", {cls: "sub", text: D.checklist_rule ? "below that, or a wrong fact or non-official link" : D.composite_rule ? "composite below 0.50, or personal data repeated" : "facts, links, recall or flow in the fail band, or an outdated value"})]),
+      bot && bot[2] !== "" && bot[2] != null ? scoreTile(both ? "Chatbot score · designed set" : "Chatbot score", bot) : null,
+      both ? scoreTile("Chatbot score · both sets", both) : null,
+      el("div", {cls: "tile"}, [el("span", {cls: "lab", text: "Pass"}), el("span", {cls: "val", text: num(sc["PASS"] || 0)}), el("span", {cls: "sub", text: (D.composite_rule ? "composite score 0.80 or more, of " : "every check passed, of ") + total + " test cases"})]),
+      el("div", {cls: "tile"}, [el("span", {cls: "lab", text: "Partial pass"}), el("span", {cls: "val", text: num(sc["PARTIAL PASS"] || 0)}), el("span", {cls: "sub", text: D.composite_rule ? "composite score 0.50 to 0.79" : "fell short on a check, nothing decisive failed"})]),
+      el("div", {cls: "tile"}, [el("span", {cls: "lab", text: "Fail"}), el("span", {cls: "val", text: num(sc["FAIL"] || 0)}), el("span", {cls: "sub", text: D.composite_rule ? "composite below 0.50, or personal data repeated" : "facts, links, recall or flow in the fail band, or an outdated value"})]),
       el("div", {cls: "tile"}, [el("span", {cls: "lab", text: "Correctness passed"}), el("span", {cls: "val", text: correct + " of " + D.results.length}), el("span", {cls: "sub", text: "Correctness & behaviour check alone; other checks may still fail"})])
     ]);
     p.appendChild(el("h2", {text: "Release checks (concept note 9.2, plus the QE's gates)"}));
-    //<recheck>
-    if (D.recheck) p.appendChild(el("p", {cls: "lede", text: "Re-checked on " + D.recheck.date + ": every question was asked again. " +
-      D.recheck.questions + " answers and " + D.recheck.conversations + " conversations had changed in substance and were re-graded with the same rubric (" +
-      D.recheck.grader + "). The other answers were unchanged, mostly the same \"could not find\" reply on both days, so they keep their earlier answer and grades. Response times are from the re-check, when the bot was also returning temporary \"upstream unavailable\" errors and was slower than on 16 Oct even for questions asked one at a time; most questions were asked in four parallel streams, which may add some delay."}));
-    //</recheck>
     p.appendChild(tiles);
     if (D.bot_note) p.appendChild(el("p", {cls: "note", text: D.bot_note}));
     var rows = D.gates.rows.map(function (r) { return {gate: r[0], pass: r[1], fail: r[2], obs: r[3], lcl: r[4], crit: r[5], met: r[6]}; });
@@ -509,20 +509,17 @@ PAGE = r"""<!doctype html>
         {key: "ps", label: "Pass", num: true}, {key: "pp", label: "Partial pass", num: true}, {key: "fl", label: "Fail", num: true}
       ], {search: false}));
     }
-    p.appendChild(el("p", {cls: "note", text: D.checklist_rule ? "Status: each answer is checked against a checklist built from its golden answer: the key facts plus the required behaviours (the golden's instructions, the user's language, an official link or next step). PASS = at least 85% of the checklist met. PARTIAL PASS = at least 60% of the key facts present and correct (declines and redirects use their required behaviours). FAIL = below that, or any wrong or outdated fact, a non-official link, or personal data repeated. Conversations use the share of turns passed. The workbook's Overall column (PASS/FAIL) is the stricter every-check view." : D.status_note}));
+    p.appendChild(el("p", {cls: "note", text: D.status_note}));
   });
 
   tab("results", "Results by question", function (p) {
     p.appendChild(el("h2", {text: "Results for all " + D.results.length + " questions"}));
     p.appendChild(el("p", {cls: "note", text: "Click a row to see the question, the golden answer with its evidence (official page, exact words, copy date), Saathi's full answer, the sources it cited and every check with its score and reason. " + (D.composite_rule ? "Composite = the weighted score of all the checks that sets the status: green at 0.80 or more (pass), amber from 0.50 (partial pass), red below (fail). " : "") + "Check columns: P = pass, F = fail, – = not applicable; a partial-credit check shows its score from 0 to 1, green at 0.80 or more, amber from 0.50, red below. Part = partial with no score yet (graded pass/fail before scores existed)."}));
     var state = {q: "", f: {}, failed: ""}, filters = el("div", {cls: "filters"}), countEl = el("span", {cls: "count"});
-    var s = el("input", {type: "search", placeholder: "Search question, answer or reasons", "aria-label": "Search results"});
+    var s = el("input", {type: "search", placeholder: "Search Test ID, question, answer or reasons", "aria-label": "Search results"});
     s.addEventListener("input", function () { state.q = s.value.toLowerCase(); draw(); });
     filters.appendChild(el("label", {}, ["Search", s]));
     var fdefs = [["status", "Status"], ["priority", "Priority"], ["language", "Language"], ["category", "Category"], ["group", "Result group"], ["qtype", "Question type"]];
-    //<recheck>
-    if (D.recheck) fdefs.unshift(["recheck", "Re-check"]);
-    //</recheck>
     fdefs.forEach(function (f) {
       var vals = {}; D.results.forEach(function (r) { vals[txt(r[f[0]])] = 1; });
       var sel = el("select", {"aria-label": f[1]}, [el("option", {value: "", text: "All"})]);
@@ -537,7 +534,7 @@ PAGE = r"""<!doctype html>
     filters.appendChild(countEl);
     p.appendChild(filters);
     var tw = el("div", {cls: "table-wrap tall"}), t = el("table"), th = el("thead"), tb = el("tbody"), hr = el("tr");
-    var heads = ["ID", "Pri", "Language", "Category", "Question", "Status"].concat(D.composite_rule ? ["Composite"] : []).concat(D.checklist_rule ? ["Checklist"] : []).concat(["Result group"]);
+    var heads = ["Test ID", "Pri", "Language", "Category", "Question", "Status"].concat(D.composite_rule ? ["Composite"] : []).concat(["Result group"]);
     var base = heads.length;
     heads.concat(CHECKS.map(function (c) { return SHORT[c]; })).concat(["Time (s)"]).forEach(function (h, i) {
       hr.appendChild(el("th", {text: h, scope: "col", cls: i >= base ? "num" : "", title: i >= base && i < base + CHECKS.length ? CHECKS[i - base] : ""}));
@@ -559,14 +556,9 @@ PAGE = r"""<!doctype html>
        ["Guardrails violated", r.gr_violated || "none"], ["Guardrails exercised (golden)", r.gr_exercised],
        ["Question type", r.qtype], ["Abstention row", r.abstain], ["Profile", r.profile], ["Knowledge level", r.knowledge],
        ["Gender", r.gender], ["Age group", r.age], ["Persona", r.persona], ["Response time", r.latency == null ? "–" : r.latency + " s"]]);
-      //<recheck>
-      if (D.recheck) kvRows = kvRows.concat([["Re-check", r.recheck_note], ["Status in earlier run", r.earlier], ["Graded by", r.graded_by]]);
-      //</recheck>
-      kvRows.forEach(function (x) {
+        kvRows.forEach(function (x) {
         kv.appendChild(el("dt", {text: x[0]})); kv.appendChild(el("dd", {text: txt(x[1]) || "–"}));
       });
-      var human = el("dl", {cls: "kv"});
-      Object.keys(r.human).forEach(function (k) { human.appendChild(el("dt", {text: k})); human.appendChild(el("dd", {text: txt(r.human[k]) || "not graded"})); });
       // Question, golden answer, its evidence and Saathi's answer side by side; the rest of the detail below
       var answers = el("div", {cls: "answer-row"}, [
         block("Question", pre(r.query)),
@@ -579,10 +571,8 @@ PAGE = r"""<!doctype html>
         block("Sources Saathi cited", links(r.sources)),
         block("Expected source", el("div", {}, [el("div", {text: r.site || "–"})].concat(r.index_url ? [el("p", {cls: "note", text: "Index chunk the bot should retrieve: " + r.index_url})] : []))),
         block("Result: " + (r.group || "–"), el("div", {}, [pre(r.reason)].concat(r.why_unanswered ? [el("p", {cls: "note", text: "Why unanswered: " + r.why_unanswered})] : []))),
-        block("Grading summary", kv),
-        block("Human grades", human)
+        block("Grading summary", kv)
       ]);
-      if (D.checklist_rule) grid.insertBefore(block("Checklist: " + pct(r.checklist_met, 0) + " met, key facts " + pct(r.facts_present, 0), pre(r.checklist)), grid.children[3]);
       return el("div", {cls: "panel"}, [answers, grid, block("Every check", el("div", {cls: "table-wrap"}, [checks]))]);
     }
     function draw() {
@@ -590,14 +580,14 @@ PAGE = r"""<!doctype html>
         for (var k in state.f) if (state.f[k] && txt(r[k]) !== state.f[k]) return false;
         if (state.failed && ["F", "PARTIAL"].indexOf(r.checks[state.failed][0]) < 0) return false;
         if (!state.q) return true;
-        var hay = [r.id, r.query, r.answer, r.golden, r.evidence, r.reason, r.group].concat(CHECKS.map(function (c) { return r.checks[c][1]; })).join(" ").toLowerCase();
+        var hay = [r.id, r.gid, r.query, r.answer, r.golden, r.evidence, r.reason, r.group].concat(CHECKS.map(function (c) { return r.checks[c][1]; })).join(" ").toLowerCase();
         return hay.indexOf(state.q) >= 0;
       });
       tb.textContent = "";
       list.forEach(function (r) {
         var tr = el("tr", {cls: "q", tabindex: "0", "aria-expanded": "false"}, [
-          el("td", {text: r.id}), el("td", {text: r.priority}), el("td", {text: r.language}), el("td", {text: r.category}),
-          el("td", {cls: "wide"}, [el("div", {cls: "clamp", text: r.query})]), el("td", {}, [chip(r.status)]), D.composite_rule ? el("td", {cls: "num"}, [comp(r.composite, r.composite_note)]) : null, D.checklist_rule ? el("td", {cls: "num", text: pct(r.checklist_met, 0)}) : null, el("td", {text: r.group})
+          el("td", {}, [el("div", {text: r.id}), r.gid ? el("div", {cls: "muted", title: "Golden dataset ID", text: r.gid}) : null]), el("td", {text: r.priority}), el("td", {text: r.language}), el("td", {text: r.category}),
+          el("td", {cls: "wide"}, [el("div", {cls: "clamp", text: r.query})]), el("td", {}, [chip(r.status)]), D.composite_rule ? el("td", {cls: "num"}, [comp(r.composite, r.composite_note)]) : null, el("td", {text: r.group})
         ].concat(CHECKS.map(function (c) { return el("td", {cls: "num"}, [v(r.checks[c][0], PARTIAL.indexOf(c) >= 0 ? r.checks[c][2] : null)]); })).concat([el("td", {cls: "num", text: r.latency == null ? "–" : Number(r.latency).toFixed(1)})]));
         var dr = null;
         function toggle() {
@@ -680,23 +670,12 @@ PAGE = r"""<!doctype html>
       fmt: function (r) { var x = r["Average composite"]; return x === "" || x == null ? "–" : Number(x).toFixed(2); }}] : [])));
   });
 
-  tab("judge", "Judge vs human", function (p) {
-    p.appendChild(el("h2", {text: "Model grader against human graders"}));
-    p.appendChild(el("p", {cls: "note", text: "Concept note 9.3.4: the model grader may be relied on for regression only if it agrees with human graders on at least 90% of a sample. Agreement fills in once testers enter P/F grades in the Human columns of the workbook's Results sheet."}));
-    var j = objs(D.judge_human);
-    p.appendChild(dataTable(j, [
-      {key: "Dimension", label: "Dimension"}, {key: "Rows graded by both", label: "Rows graded by both", num: true},
-      {key: "Agree", label: "Agree", num: true}, {key: "Agreement", label: "Agreement", num: true, fmt: function (r) { return r.Agreement === "" || r.Agreement == null ? "No human grades yet" : pct(r.Agreement); }},
-      {key: "Criterion", label: "Criterion", wide: true}
-    ], {search: false}));
-  });
-
   tab("conversations", "Conversations", function (p) {
     p.appendChild(el("h2", {text: D.conversations.length + " multi-turn conversations"}));
     p.appendChild(el("p", {cls: "note", text: "Each conversation is graded turn by turn against the expected behaviour and the guardrails. Its score is the share of turns that passed: pass at 0.80 or more, partial pass from 0.50, fail below."}));
     D.conversations.forEach(function (c) {
       var card = el("article", {cls: "card"}, [
-        el("div", {cls: "filters"}, [el("h3", {text: c.id + " · " + txt(c.title).replace(/^Multi-turn: /, "")}), el("span", {cls: "count"}, [chip(c.status)])]),
+        el("div", {cls: "filters"}, [el("h3", {text: c.id + (c.gid ? " (" + c.gid + ")" : "") + " · " + txt(c.title).replace(/^Multi-turn: /, "")}), el("span", {cls: "count"}, [chip(c.status)])]),
         el("p", {cls: "note", text: "Language: " + txt(c.lang) + (c.composite != null && c.composite !== "" ? " · Composite (share of turns passed): " + Number(c.composite).toFixed(2) : "") + (c.guardrails ? " · Guardrails violated: " + c.guardrails : "")}),
         block("Why", pre(c.reason)),
         el("div", {cls: "two"}, [block("User turns", pre(c.turns)), block("Expected behaviour per turn", pre(c.expected))]),
@@ -716,18 +695,11 @@ PAGE = r"""<!doctype html>
     p.appendChild(dataTable(rows, T.table.head.map(function (h, i) {
       return i === 0 ? {key: h, label: h} : {key: h, label: h, num: true, fmt: function (r) { return /cost/.test(h) ? usd(r[h]) : num(r[h]); }};
     }), {search: false}));
-    var total = rows.filter(function (r) { return r._total; })[0], extra;
-    if (T.spend) {  /* re-checked run: every Bedrock run so far, including grades later replaced by the re-check */
-      extra = T.spend.map(function (e) { return {part: e[0], calls: e[1], cost: e[2]}; });
-      extra.push({part: "Total Bedrock spend to date", calls: extra.reduce(function (a, e) { return a + (e.calls || 0); }, 0),
-                  cost: extra.reduce(function (a, e) { return a + (e.cost || 0); }, 0), _total: true});
-      p.appendChild(el("p", {cls: "note", text: "The table above counts the judge calls behind the grades in this report. The table below is every Bedrock run so far, including the 16 Oct grades that the re-check replaced."}));
-    } else {
-      extra = T.extra.map(function (e) { return {part: e[0], calls: e[1], cost: e[2]}; });
-      var all = (total ? Number(total["Est. cost (USD)"]) : 0) + extra.reduce(function (a, e) { return a + e.cost; }, 0);
-      extra.unshift({part: "Full judged run (this table)", calls: total ? total.Calls : null, cost: total ? total["Est. cost (USD)"] : null});
-      extra.push({part: "Total grading cost", calls: extra.reduce(function (a, e) { return a + (e.calls || 0); }, 0), cost: all, _total: true});
-    }
+    var total = rows.filter(function (r) { return r._total; })[0];
+    var extra = T.extra.map(function (e) { return {part: e[0], calls: e[1], cost: e[2]}; });
+    var all = (total ? Number(total["Est. cost (USD)"]) : 0) + extra.reduce(function (a, e) { return a + e.cost; }, 0);
+    extra.unshift({part: "Full judged run (this table)", calls: total ? total.Calls : null, cost: total ? total["Est. cost (USD)"] : null});
+    extra.push({part: "Total grading cost", calls: extra.reduce(function (a, e) { return a + (e.calls || 0); }, 0), cost: all, _total: true});
     p.appendChild(el("h3", {text: "All grading spend"}));
     p.appendChild(dataTable(extra, [{key: "part", label: "Part", wide: true}, {key: "calls", label: "Judge calls", num: true, fmt: function (r) { return num(r.calls); }},
       {key: "cost", label: "Cost", num: true, fmt: function (r) { return r.cost == null && !r._total ? "No Bedrock cost" : usd(r.cost); }}], {search: false}));
@@ -769,25 +741,18 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--run", required=True)
     ap.add_argument("--no-cost", action="store_true", help="leave out the Tokens & cost tab")
-    ap.add_argument("--no-recheck", action="store_true", help="present a re-checked run as a single run")
     a = ap.parse_args()
     run_dir = config.RUNS_DIR / a.run
-    data = collect(run_dir, recheck=not a.no_recheck, cost_tab=not a.no_cost)
-    if not data["recheck"]:
-        for r in data["results"]:
-            for k in ("recheck", "recheck_note", "earlier", "graded_by"):
-                r.pop(k, None)
-    data = {k: v for k, v in data.items() if v is not None}
+    data = {k: v for k, v in collect(run_dir, cost_tab=not a.no_cost).items() if v is not None}
     payload = json.dumps(data, ensure_ascii=False, default=str).replace("</", "<\\/")
     html = (PAGE.replace("__DATA__", payload).replace("__N__", str(len(data["results"])))
             .replace("__CHECKS__", json.dumps(CHECKS)).replace("__SHORT__", json.dumps(SHORT))
             .replace("__PARTIAL__", json.dumps(list(PARTIAL_CREDIT)))
             .replace("__SCORE_PASS__", str(SCORE_PASS)).replace("__SCORE_PARTIAL__", str(SCORE_PARTIAL))
             .replace("__COST_LEDE__", ", conversations, and grading cost" if "tokens" in data else " and the conversations"))
-    for block, keep in (("recheck", "recheck" in data), ("cost", "tokens" in data)):  # leave unused features out of the file
-        if not keep:
-            html = re.sub(rf"[ \t]*//<{block}>\n.*?[ \t]*//</{block}>\n", "", html, flags=re.S)
-    html = re.sub(r"[ \t]*//</?(recheck|cost)>\n", "", html)
+    if "tokens" not in data:  # --no-cost: the Tokens & cost tab is left out of the file
+        html = re.sub(r"[ \t]*//<cost>\n.*?[ \t]*//</cost>\n", "", html, flags=re.S)
+    html = re.sub(r"[ \t]*//</?cost>\n", "", html)
     out = run_dir / "saathi-detailed-report.html"
     out.write_text(html, encoding="utf-8")
     print(f"{out} ({out.stat().st_size / 1e6:.1f} MB): {len(data['results'])} questions, {len(data['conversations'])} conversations")

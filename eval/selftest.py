@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bot_answers  # noqa: E402
 import config  # noqa: E402
 
 PIB_MSP = "https://www.pib.gov.in/PressReleasePage.aspx?PRID=2316941"
@@ -81,11 +82,14 @@ def main():
     config.BOT_ADAPTER = "curl"  # the fake bot speaks the generic curl/JSON shape
     run = "selftest"
     shutil.rmtree(config.RUNS_DIR / run, ignore_errors=True)
-    # The fake bot's canned answers are for questions of the checked October set, so the self-test always uses that
-    # workbook, whichever golden set the evaluations use (config.WORKBOOK).
-    config.WORKBOOK = config.ROOT / "golden_test_cases_final_20261028.xlsx"
+    # The fake bot's canned answers are for six questions of the checked October set. The self-test reads them from
+    # its own small dataset (selftest_golden.json), whichever golden set the evaluations use (config.GOLDEN_DATASET).
+    # It works on a copy: collecting writes the bot's answers into the dataset, and the file in eval/ must stay as it is.
+    import tempfile
+    config.GOLDEN_DATASET = Path(tempfile.mkdtemp()) / "selftest_golden.json"
+    shutil.copy(config.HERE / "selftest_golden.json", config.GOLDEN_DATASET)
 
-    from workbook import load_rows
+    from golden_set import load_rows
     rows = load_rows()
     ids = [i for i, r in rows.items() if any(r["Query (type exactly)"].startswith(k) for k in CANNED)]
     assert len(ids) == len(CANNED), f"expected {len(CANNED)} matching rows, got {ids}"
@@ -96,7 +100,12 @@ def main():
 
     import run_eval
     from pages import get_page, ingested_domains
-    responses = run_eval._read_jsonl(config.RUNS_DIR / run / "responses.jsonl")
+    responses = bot_answers.questions(config.RUNS_DIR / run)
+    import golden_set
+    held = golden_set.bot_responses()
+    in_run = {r["id"]: r for r in config.read_jsonl(config.RUNS_DIR / run / "responses.jsonl")}
+    assert sorted(held) == sorted(ids) == sorted(in_run), "each answer must be saved in the golden dataset and in the run folder"
+    assert all(held[i]["run"] == run and held[i]["answer"] == in_run[i]["answer"] for i in ids), "the two copies differ"
     assert all(r["sources"] for r in responses), "bot_client did not extract sources"
     pages = {u: get_page(u) for r in responses for u in r["sources"]}
     results = asyncio.run(run_eval.evaluate_run(responses, rows, pages, FakeJudge(), ingested_domains(), 4))
@@ -120,6 +129,10 @@ def main():
     for name, got, want in checks:
         ok &= got == want
         print(f"{'OK ' if got == want else 'BAD'} {name}: got {got}, want {want}")
+    down = [f"{u} ({p.get('error') or p.get('status')})" for u, p in pages.items() if p.get("error") and "passportindia" not in u]
+    if not ok and down:  # the planted problems sit on real official pages; one that is down cannot be checked
+        print("Note: these official pages did not open from this machine just now, so the checks that read them could not "
+              "run; try again later:\n  " + "\n  ".join(down))
     curl.unlink()
     srv.shutdown()
     print("SELFTEST", "PASSED" if ok else "FAILED", "- report:", config.RUNS_DIR / run / "report.xlsx")

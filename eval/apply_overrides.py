@@ -18,8 +18,7 @@ results.jsonl the first time):
                              cited (scoring.credit_recall; QE decision 6 Nov 2026; uses facts_split.jsonl for answers
                              graded pass/fail only)
 Each changed check keeps the grade it replaced under "original". Run from the command line, it also rebuilds
-report.xlsx; then run ./build_reports.sh RUN for the other report files. --fixed-reply-rule and --regrade-genuineness
-are accepted for older notes; every layer always applies.
+report.xlsx; then run ./build_reports.sh RUN for the other report files. Every layer always applies.
 """
 import argparse
 import hashlib
@@ -28,29 +27,31 @@ import shutil
 from collections import Counter
 from types import SimpleNamespace
 
+import bot_answers
 import config
+from golden_set import is_conversation
 from metrics import FIXED_REPLY, FIXED_REPLY_FLOW, SourceGenuineness, SourceRecall, conversation_score
 from scoring import SCORE_PASS, credit_recall
 
 
-def _jl(path):
-    return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()] if path.exists() else []
-
-
 def _cached(u):
     p = config.CACHE_DIR / (hashlib.sha1(u.encode()).hexdigest() + ".json")
-    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {"status": None, "final": "", "text": "", "error": "not fetched"}
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):  # never fetched, or a cache file cut short by an interrupted run
+        return {"status": None, "final": "", "text": "", "error": "not fetched"}
 
 
 def derive(run_dir, verbose=True):
     from pages import index_domains, ingested_domains
-    from workbook import load_evidence, load_rows
+    from golden_set import load_evidence, load_rows
+    config.require_bot_content()  # layer 3 re-scores links and recall against the index export
     orig = run_dir / "results.judge-original.jsonl"
     if not orig.exists():
         shutil.copy2(run_dir / "results.jsonl", orig)
-    records = _jl(orig)  # always start from the judge's grades of the full run
-    resp = {r["id"]: r for r in _jl(run_dir / "responses.jsonl")}
-    convs = {c["id"]: c for c in _jl(run_dir / "conversations.jsonl")}
+    records = config.read_jsonl(orig)  # always start from the judge's grades of the full run
+    resp = {r["id"]: r for r in bot_answers.questions(run_dir)}
+    convs = {c["id"]: c for c in bot_answers.conversations(run_dir)}
     changed = []
 
     def setv(rec, metric, new, layer):
@@ -74,7 +75,7 @@ def derive(run_dir, verbose=True):
     by_id = {(r["id"], "conversation" in r): r for r in records}
     # 1. later re-grades
     rejudged = set()
-    for r in _jl(run_dir / "results.rejudge.jsonl"):
+    for r in config.read_jsonl(run_dir / "results.rejudge.jsonl"):
         conv = "conversation" in r
         rec = by_id.get((r["id"], conv))
         if rec is None:
@@ -100,12 +101,11 @@ def derive(run_dir, verbose=True):
             setv(rec, "Response flow", {**na, "reason": FIXED_REPLY_FLOW}, "fixed-reply rule")
     # 3. rule re-scoring from saved data
     rows, ingested, evidence, indexed = load_rows(), ingested_domains(), load_evidence(), index_domains()
-    by_query = {r["Query (type exactly)"]: r for r in rows.values()}
     for rec in records:
         if "metrics" not in rec:
             continue
         r = resp.get(rec["id"], {})
-        row = by_query.get(r.get("query")) or rows.get(rec["id"])
+        row = rows.get(rec["id"])
         md = {"row": row, "sources": r.get("sources") or [], "answer": r.get("answer") or "", "kind": r.get("kind"),
               "pages": {u: _cached(u) for u in r.get("sources") or []}, "evidence": evidence.get(row["Test ID"]),
               "checked_urls": [pg.get("url") for s in r.get("sources_checked") or [] for pg in s.get("pages", [])]}
@@ -137,17 +137,17 @@ def derive(run_dir, verbose=True):
             if verbose:
                 print(f"  override of {o['id']} {o['metric']} skipped: re-graded since (see results.rejudge.jsonl)")
             continue
-        rec = by_id.get((o["id"], o["metric"] == "Conversation flow" and o["id"].startswith("MT-")))
+        rec = by_id.get((o["id"], o["metric"] == "Conversation flow" and is_conversation(o["id"])))
         if rec:
             setv(rec, o["metric"], {"verdict": o["verdict"], "score": o.get("score"), "reason": o["reason"],
                                     "guardrails": o.get("guardrails")}, "set by a person")
     # 5. Source recall credited when the facts came right from other official pages
-    split = {r["id"]: r for r in _jl(run_dir / "facts_split.jsonl")}
+    split = {r["id"]: r for r in config.read_jsonl(run_dir / "facts_split.jsonl")}
     for rec in records:
         credited = credit_recall(rec.get("metrics"), split.get(rec["id"]))
         if credited:
             setv(rec, "Source recall", credited, "recall credit")
-    (run_dir / "results.jsonl").write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records), encoding="utf-8")
+    config.write_jsonl(run_dir / "results.jsonl", records)
     if verbose:
         print(f"results.jsonl re-derived from {orig.name}: {len(changed)} grades differ from the judge's original")
         for (layer, metric, a, b), n in sorted(Counter((c[4], c[1], c[2], c[3]) for c in changed).items()):
@@ -158,8 +158,6 @@ def derive(run_dir, verbose=True):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--run", required=True)
-    ap.add_argument("--fixed-reply-rule", action="store_true", help=argparse.SUPPRESS)
-    ap.add_argument("--regrade-genuineness", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
     derive(config.RUNS_DIR / a.run)
     from run_eval import report_only

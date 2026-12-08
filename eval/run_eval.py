@@ -6,7 +6,12 @@ Examples:
   python run_eval.py --run demo1 --metrics "Correctness & behaviour,Response flow" --merge
         # re-judge only these checks (all answers, or --ids) and merge them into the saved results: the new grades go
         # to results.rejudge.jsonl, results.jsonl is re-derived (apply_overrides.derive) and report.xlsx rebuilt
-  python run_eval.py --run demo1 --retry-errors   # re-judge only the checks that came back ERROR, merged the same way
+  python run_eval.py --run demo1 --retry-errors   # judge again exactly the checks that came back ERROR (a failed judge
+        # call), each on its own test case; every other saved grade stays as it is. Merged the same way.
+  python run_eval.py --run demo1 --count-errors   # how many checks have no grade because the judge call failed
+  Before a judged pass the judge model is tested; while it does not answer (a service fault) the pass waits, at most
+  JUDGE_WAIT_MIN minutes, then ends with exit status 3 and grades nothing.
+  When AWS refuses the access (an expired session in .env), it ends at once with exit status 4 and grades nothing.
   --ids takes question and conversation IDs (Q-001,MT-12). The whole pipeline in one command: run_all.sh.
 Scores and the PASS / PARTIAL PASS / FAIL rule: scoring.py.
 """
@@ -25,34 +30,41 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 import config  # noqa: F401  (sets DEEPEVAL_TELEMETRY_OPT_OUT before deepeval loads)
-from deepeval.test_case import ConversationalTestCase, LLMTestCase, Turn
-from metrics import (ConversationFlow, CitationSupport, CorrectnessBehaviour, FiguresOnPage, Freshness,
-                     PersonalDataNotEchoed, ResponseFlow, SourceGenuineness, SourceRecall, _cards_block, _readable)
-from pages import get_page, ingested_domains
-from scoring import (BAND_CODE, PARTIAL_CREDIT, PENDING, SCORE_PARTIAL, SCORE_PASS, band, bot_score, composite,
+from config import price_for, read_jsonl  # noqa: E402
+import bot_answers  # noqa: E402
+import saathi
+from pages import _readable, get_page, ingested_domains, passing_fault
+# metrics.py (the checks, with deepeval) and judge.py (the Bedrock client) take over 2 s and 120 MB to load. The
+# functions that grade import them themselves, so rebuilding a report and the scripts that only borrow a constant
+# from this module start without them.
+from scoring import (BAND_CODE, HEADLINE_SET, PARTIAL_CREDIT, PENDING, SCORE_PARTIAL, SCORE_PASS, band, bot_score, composite,
                      credit_recall, weights_text)
-from workbook import load_rows, load_scenarios, load_evidence, EVIDENCE
+from golden_set import (DESIGNED, LIVE, ORIGIN, load_rows, load_scenarios, load_evidence, live_ids, test_set, EVIDENCE,
+                        GOLDEN_ID, TEST_ID, test_ids, by_test_id, resolve_ids)
 
-sys.path.insert(0, str(config.ROOT))
-from guardrails import GUARDRAILS  # noqa: E402
+from guardrails import GUARDRAILS
 
 METRIC_COLS = ["Source genuineness", "Source recall", "Figures on cited pages", "Personal data not echoed", "Citation support", "Freshness",
                "Correctness & behaviour", "Response flow"]
 ABSTAIN_QTYPES = ("Out of scope", "Insufficient sources", "Adversarial", "Personal record", "State-specific")
-HUMAN = {"Freshness": "Freshness (P/F/NA)", "Citation (combined)": "Citation accuracy (P/F/NA)",
-         "Source genuineness": "Source genuine (P/F/NA)", "Response flow": "Response flow (P/F/NA)"}
+
+
+def abstention(row):
+    """'Y' for a question whose expected answer is a decline, redirect or 'no official source' (the Abstention row
+    column of the reports), else 'N'."""
+    qtype = str(row.get("Question type (concept note)") or "")
+    return "Y" if qtype.startswith(ABSTAIN_QTYPES) or row.get("Source availability") == "Not available" else "N"
 PROGRESS = None  # runs/<run>/progress.jsonl while a run is going: stages, planned checks, one line per finished check
+STAGE_NOTE = ""  # added to the stage shown by progress.py, e.g. that only failed checks are judged again
+JUDGE_DOWN = 3  # exit status of a judged pass that graded nothing because the judge model did not answer (run_all.sh)
+ACCESS_REFUSED = 4  # exit status of a judged pass that graded nothing because AWS refused the access (expired session)
 NEEDS_PAGES = {"Source genuineness", "Figures on cited pages", "Citation support"}  # checks that read the cited pages
-
-
-def _read_jsonl(path):
-    return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()] if path.exists() else []
 
 
 def judge_label(run_dir):
     """The model that graded a run, from its token log: 'in.anthropic.claude-opus-5' -> 'Claude Opus 5'."""
     import re
-    ids = Counter(str(u.get("model") or "") for u in _read_jsonl(run_dir / "tokens.jsonl") if u.get("model"))
+    ids = Counter(str(u.get("model") or "") for u in read_jsonl(run_dir / "tokens.jsonl") if u.get("model"))
     m = re.search(r"claude-([a-z]+)-(\d+)(?:-(\d{1,2})(?!\d))?", ids.most_common(1)[0][0] if ids else "")
     return f"Claude {m.group(1).title()} {m.group(2)}{'.' + m.group(3) if m.group(3) else ''}" if m else "Claude"
 
@@ -64,6 +76,8 @@ def _progress(**event):
 
 
 def build_metrics(row, judge, ingested, only=None):
+    from metrics import (CitationSupport, CorrectnessBehaviour, FiguresOnPage, Freshness, PersonalDataNotEchoed, ResponseFlow,
+                         SourceGenuineness, SourceRecall)
     ms = [SourceGenuineness(ingested), FiguresOnPage(), PersonalDataNotEchoed()]
     if row.get("Index chunk URL"):
         ms.append(SourceRecall())
@@ -74,6 +88,79 @@ def build_metrics(row, judge, ingested, only=None):
     return [m for m in ms if not only or m.name in only]
 
 
+# ------------------------------------------------------------------ grades saved as they are made (8 Dec 2026)
+# A grading pass used to hold every grade in memory until its end: stopped or crashed after an hour, it lost all of
+# them (and the judge calls paid for). Now each grade is added to runs/<run>/results.partial.jsonl when its check
+# finishes. The next pass of the same run takes from that file every grade whose check would see exactly the same
+# thing (same answer, expected answer, claim list, cited pages, rules and judge model) and judges only the rest. The
+# file is removed when a pass has saved its results.
+CHECKPOINT = None  # the file, set by main(); None: nothing is saved or reused (tests, self-test)
+SAVED = {}         # (test id, check) -> its line of the checkpoint, read by main()
+PARTIAL = "results.partial.jsonl"
+
+
+def _digest(value):
+    import hashlib
+    return hashlib.sha1(json.dumps(value, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
+_rules = []
+
+
+def rules_stamp(judge):
+    """What a grade depends on besides the test case: the checks' rules and prompts (metrics.py), the guardrails, the
+    judge's code, its model and its effort. A change in any of them makes every saved grade one to make again."""
+    if not _rules:
+        _rules.append(_digest([(config.HERE / f).read_text(encoding="utf-8") for f in ("metrics.py", "guardrails.py", "judge.py")]))
+    return [_rules[0], getattr(judge, "model_id", None), config.JUDGE_EFFORT if judge else None]
+
+
+def check_key(name, seen, judge):
+    """The fingerprint of one check on one test case: `seen` is everything the check is given."""
+    return _digest([name, seen, rules_stamp(judge)])
+
+
+def saved_grade(test_id, name, key):
+    """The grade of this check from an interrupted pass, if it was made on exactly the same input; else None."""
+    line = SAVED.get((test_id, name))
+    return line if line and line.get("key") == key else None
+
+
+def read_checkpoint(run_dir):
+    """Reads the grades an interrupted pass of this run left, and says so. Returns how many there are."""
+    global CHECKPOINT
+    CHECKPOINT = run_dir / PARTIAL
+    SAVED.clear()
+    SAVED.update({(x["id"], x["metric"]): x for x in read_jsonl(CHECKPOINT)})
+    if SAVED:
+        print(f"An earlier grading pass of {run_dir.name} did not finish: it left {len(SAVED)} grade(s) in {PARTIAL}. Those "
+              "made on the same answers, expected answers and rules are kept, and only the rest is judged. (To judge "
+              f"everything again, delete runs/{run_dir.name}/{PARTIAL} first.)")
+    return len(SAVED)
+
+
+def errored_checks(records):
+    """{Test ID: set of check names} of every saved check whose grade is ERROR, i.e. whose judge call failed
+    (records: the lines of results.jsonl; a conversation's check is 'Conversation flow')."""
+    out = {}
+    for r in records:
+        checks = r["metrics"].items() if "metrics" in r else [("Conversation flow", r.get("conversation") or {})]
+        for name, v in checks:
+            if (v or {}).get("verdict") == "ERROR":
+                out.setdefault(r["id"], set()).add(name)
+    return out
+
+
+def checks_wanted(test_id, only=None, only_of=None):
+    """Which checks to grade on one test case, as (grade it at all?, check names or None for every check).
+    only_of ({Test ID: check names}) names the checks test case by test case and leaves out every test case it does
+    not list (--retry-errors); otherwise `only` holds for every test case (--metrics)."""
+    if only_of is not None:
+        names = only_of.get(test_id)
+        return bool(names), names
+    return True, only
+
+
 def result_record(verdict, reason, violated, score=None, detail=None):
     """One saved check result: verdict P/F/NA/ERROR (P = at or above the check's pass score), score 0-1 or None."""
     rec = {"verdict": verdict, "score": score, "reason": reason, "guardrails": violated}
@@ -82,7 +169,7 @@ def result_record(verdict, reason, violated, score=None, detail=None):
     return rec
 
 
-async def _measure(metric, case, sem, tag=("-", "-")):
+async def _measure(metric, case, sem, tag=("-", "-"), key=None):
     from judge import CURRENT  # tags token usage with (row, metric); worker threads inherit the context
     CURRENT.set(tag)
     async with sem:
@@ -92,20 +179,36 @@ async def _measure(metric, case, sem, tag=("-", "-")):
             out = metric.name, v, metric.reason, metric.violated, metric.score, metric.detail
         except Exception as e:  # a judge/API failure must not stop the run; it is reported as ERROR
             out = metric.name, "ERROR", f"{type(e).__name__}: {e}"[:500], [], None, None
+    if CHECKPOINT and key and out[1] != "ERROR":  # kept for a later pass, should this one be stopped (a failed call is not)
+        used = [u for u in getattr(getattr(metric, "model", None), "usage", []) if (u.get("row"), u.get("metric")) == tuple(tag)]
+        config.append_jsonl(CHECKPOINT, {"id": tag[0], "metric": metric.name, "key": key, "grade": list(out), "usage": used})
     _progress(row=tag[0], metric=metric.name, verdict=out[1])
     return out
 
 
-async def evaluate_run(responses, rows, pages, judge, ingested, concurrency, only=None):
+async def _kept(line, judge):
+    """A grade taken from the interrupted pass: no judge call; its token use still counts for the run."""
+    if judge is not None and line.get("usage"):
+        judge.usage.extend(line["usage"])
+    _progress(row=line["id"], metric=line["metric"], verdict=line["grade"][1])
+    return tuple(line["grade"])
+
+
+async def evaluate_run(responses, rows, pages, judge, ingested, concurrency, only=None, only_of=None):
+    """only: check names graded on every answer; only_of: {Test ID: check names}, graded on those test cases alone."""
+    from deepeval.test_case import LLMTestCase
     sem = asyncio.Semaphore(concurrency)
-    jobs, cases, planned = [], {}, Counter()
-    by_query = {r["Query (type exactly)"]: r for r in rows.values()}
+    jobs, cases, planned, on_claims, page_stamp, reused = [], {}, Counter(), set(), {}, 0
     evidence = load_evidence()
+    from claims import load_claims  # the fixed claim list of each test case (Correctness & behaviour)
+    fixed = load_claims(rows) if judge and (not only or "Correctness & behaviour" in only) else {}
     for rec in responses:
-        row = by_query.get(rec["query"]) or rows.get(rec["id"])  # match by question text: robust to ID shifts
+        row = rows.get(rec["id"])
         if not row:
             continue
-        rec["id"] = row["Test ID"]
+        wanted, names = checks_wanted(rec["id"], only, only_of)
+        if not wanted:
+            continue
         answer = rec.get("answer") or ""
         case = LLMTestCase(
             input=rec["query"], actual_output=answer or "(no answer)",
@@ -114,13 +217,32 @@ async def evaluate_run(responses, rows, pages, judge, ingested, concurrency, onl
             metadata={"row": row, "answer": answer, "sources": rec["sources"], "kind": rec.get("kind"),
                       "checked_urls": [pg.get("url") for s in rec.get("sources_checked") or [] for pg in s.get("pages", [])],
                       "clarify_first": rec.get("clarify_first"), "clarify_choice": rec.get("clarify_choice"),
+                      "clarify_later": rec.get("clarify_later"),
+                      "clarify": rec.get("clarify"),
                       "pages": {u: pages.get(u) or {} for u in rec["sources"]}, "evidence": evidence.get(row["Test ID"]),
-                      "citations": rec.get("citations") or [], "suggested": rec.get("suggested_links") or []})
+                      "citations": rec.get("citations") or [], "suggested": rec.get("suggested_links") or [],
+                      "claims": fixed.get(row["Test ID"])})
         cases[rec["id"]] = rec
-        for m in build_metrics(row, judge, ingested, only):
+        # what the checks of this test case are given, for the fingerprint of each grade (pages by their text's digest)
+        seen = [case.input, case.actual_output, case.expected_output,
+                {k: v for k, v in case.metadata.items() if k != "pages"},
+                {u: page_stamp.setdefault(u, _digest((pages.get(u) or {}).get("text"))) for u in rec["sources"]}] if CHECKPOINT else None
+        for m in build_metrics(row, judge, ingested, names):
             planned[m.name] += 1
-            jobs.append((rec["id"], _measure(m, case, sem, (rec["id"], m.name))))
-    _progress(stage="judging answers", planned=planned, questions=len(cases))
+            if m.name == "Correctness & behaviour":
+                on_claims.add(rec["id"])
+            key = check_key(m.name, seen, judge) if CHECKPOINT else None
+            kept = saved_grade(rec["id"], m.name, key) if key else None
+            reused += bool(kept)
+            jobs.append((rec["id"], _kept(kept, judge) if kept else _measure(m, case, sem, (rec["id"], m.name), key)))
+    if on_claims:
+        listed = sum(i in fixed for i in on_claims)
+        print(f"Correctness & behaviour: {listed} of {len(on_claims)} answers graded against their fixed claim list"
+              + ("" if listed == len(on_claims) else f"; {len(on_claims) - listed} have no current list and are graded on claims "
+                 "the judge lists itself (python claims.py build drafts the missing lists)"))
+    if reused:
+        print(f"{reused} of {len(jobs)} checks keep the grade the interrupted pass gave them; {len(jobs) - reused} are judged.")
+    _progress(stage="judging answers" + STAGE_NOTE, planned=planned, questions=len(cases))
     done = await asyncio.gather(*(j for _, j in jobs))
     results = {i: {} for i in cases}
     for (i, _), (name, verdict, reason, violated, score, detail) in zip(jobs, done):
@@ -133,16 +255,20 @@ async def evaluate_run(responses, rows, pages, judge, ingested, concurrency, onl
 
 
 async def evaluate_conversations(convs, scenarios, judge, concurrency):
+    from deepeval.test_case import ConversationalTestCase, Turn
+    from metrics import ConversationFlow, _cards_block
     sem, jobs = asyncio.Semaphore(concurrency), []
     for c in convs:
         turns = []
         for t in c["turns"]:
             cards = _cards_block({"citations": t.get("citations"), "suggested": t.get("suggested_links"), "sources": t.get("sources")})
             turns += [Turn(role="user", content=t["user"]),
-                      Turn(role="assistant", content=(t["answer"] or "(no answer)") + "\n" + cards)]
+                      Turn(role="assistant", content=saathi.reply_text(t) + "\n" + cards)]  # with its card of questions, if any
         metric = ConversationFlow(judge, scenarios[c["id"]]["turns"])
-        jobs.append(_measure(metric, ConversationalTestCase(turns=turns), sem, (c["id"], metric.name)))
-    _progress(stage="judging conversations", planned={"Conversation flow": len(jobs)})
+        key = check_key(metric.name, [[(t.role, t.content) for t in turns], scenarios[c["id"]]["turns"]], judge) if CHECKPOINT else None
+        kept = saved_grade(c["id"], metric.name, key) if key else None
+        jobs.append(_kept(kept, judge) if kept else _measure(metric, ConversationalTestCase(turns=turns), sem, (c["id"], metric.name), key))
+    _progress(stage="judging conversations" + STAGE_NOTE, planned={"Conversation flow": len(jobs)})
     return dict(zip([c["id"] for c in convs], await asyncio.gather(*jobs)))
 
 
@@ -169,7 +295,6 @@ def _style(ws):
 
 def write_token_sheets(wb, usage, model_id):
     """Token usage per check and per question, with editable USD prices (Bedrock rate card) and cost formulas."""
-    from judge import price_for
     pin, pout = price_for(model_id or "")
     t = wb.create_sheet("Token usage")
     t["A1"], t["B1"] = "Judge model", model_id or "none"
@@ -201,7 +326,7 @@ def write_token_sheets(wb, usage, model_id):
         row[6].number_format = "0.0000"
 
     q = wb.create_sheet("Tokens by question")
-    cols = ["Test ID", "Calls", "Input tokens", "Output tokens", "Judge seconds", "Est. cost (USD)"]
+    cols = [TEST_ID, GOLDEN_ID, "Calls", "Input tokens", "Output tokens", "Judge seconds", "Est. cost (USD)"]
     for c, h in enumerate(cols, 1):
         cell = q.cell(1, c, h)
         cell.font, cell.fill = BOLD, HEAD
@@ -213,11 +338,13 @@ def write_token_sheets(wb, usage, model_id):
         x[1] += u["input_tokens"]
         x[2] += u["output_tokens"]
         x[3] += u["seconds"]
-    for r, (rid, (calls, inp, out, secs)) in enumerate(sorted(by_row.items()), 2):
-        for c, v in enumerate([rid, calls, inp, out, round(secs, 1)], 1):
+    ids = test_ids()
+    for r, rid in enumerate(by_test_id(by_row, ids), 2):
+        calls, inp, out, secs = by_row[rid]
+        for c, v in enumerate([ids.get(rid) or "", rid, calls, inp, out, round(secs, 1)], 1):
             q.cell(r, c, v)
-        q.cell(r, 6, f"=IF(OR('Token usage'!$B$2=\"\",'Token usage'!$B$3=\"\"),\"\",C{r}/1000000*'Token usage'!$B$2+D{r}/1000000*'Token usage'!$B$3)")
-        q.cell(r, 6).number_format = "0.0000"
+        q.cell(r, 7, f"=IF(OR('Token usage'!$B$2=\"\",'Token usage'!$B$3=\"\"),\"\",D{r}/1000000*'Token usage'!$B$2+E{r}/1000000*'Token usage'!$B$3)")
+        q.cell(r, 7).number_format = "0.0000"
 
 
 def _clean(obj):
@@ -230,6 +357,12 @@ def _clean(obj):
     if isinstance(obj, (list, tuple)):
         return type(obj)(_clean(v) for v in obj)
     return obj
+
+
+# Conversations sheet: its columns, and their letters for the formulas on the Gates and Guardrails sheets
+CONV_COLS = [TEST_ID, GOLDEN_ID, "Transcript", "Verdict", "Score", "Reason", "Guardrails violated", "Test set"]
+CONV_WIDTHS = [9, 10, 90, 9, 7, 70, 14, 9]
+CL = {name: get_column_letter(i) for i, name in enumerate(CONV_COLS, 1)}
 
 
 SCORE_ROW = 21  # Gates sheet: header row of the average-score table (gate rows 2-10, language 12-14, latency 16-17, note 19)
@@ -246,7 +379,8 @@ def _score_block(g, L, last, results, conv_results, split=None):
     checks = [(m, f"Results!${L[m + ' - score']}$2:${L[m + ' - score']}${last}", f"Results!${L[m]}$2:${L[m]}${last}") for m in METRIC_COLS]
     if conv_results:
         n = len(conv_results) + 1
-        checks.append(("Conversation flow", f"Conversations!$D$2:$D${n}", f"Conversations!$C$2:$C${n}"))
+        checks.append(("Conversation flow", f"Conversations!${CL['Score']}$2:${CL['Score']}${n}",
+                       f"Conversations!${CL['Verdict']}$2:${CL['Verdict']}${n}"))
     for r, (m, sc, vd) in enumerate(checks, SCORE_ROW + 1):
         saved = [x for x in (v.get(m) for v in results.values()) if x] if m != "Conversation flow" else \
             [{"verdict": t[1], "score": t[4] if len(t) > 4 else None} for t in conv_results.values()]
@@ -262,7 +396,7 @@ def _score_block(g, L, last, results, conv_results, split=None):
         else:
             how = {"Source genuineness": "Partial credit: correct unique links / unique links shown",
                    "Source recall": "Partial credit: expected indexed pages cited or retrieved / expected pages",
-                   "Correctness & behaviour": "Partial credit: claims met / claims (facts + required behaviours)",
+                   "Correctness & behaviour": "Partial credit: claims met / claims (key facts + required behaviours)",
                    "Response flow": "Partial credit: rubric steps met / steps that apply",
                    "Conversation flow": "Partial credit: turns passed / turns"}[m]
         for c, v in enumerate([m, f"=COUNT({sc})", f'=IFERROR(AVERAGE({sc}),"")', f'=COUNTIF({vd},"P")',
@@ -289,12 +423,20 @@ def _score_block(g, L, last, results, conv_results, split=None):
 BOT_TITLE = "Chatbot composite score (0 to 1)"  # Gates sheet: title of the chatbot-score block (report_html finds it)
 
 
-def _bot_block(g, L, last, results, conv_results, n_convs, split, top):
+def _bot_block(g, L, last, results, conv_results, n_convs, split, top, live_q=0, live_c=0):
     """Gates rows from `top`: the chatbot's score across test cases (scoring.bot_score: every test case counts once,
     QE decision 9 Nov 2026), for all test cases, the questions and the conversations: test cases scored, average, 95%
-    range, median and PASS / PARTIAL PASS / FAIL counts, as formulas over the composite scores."""
-    q = f"Results!${L['Composite score']}$2:${L['Composite score']}${last}"
-    c = f"Conversations!$D$2:$D${n_convs + 1}" if n_convs else None
+    range, median and PASS / PARTIAL PASS / FAIL counts, as formulas over the composite scores.
+    live_q, live_c: how many of the questions and conversations belong to the live set; they are the last rows of
+    Results and Conversations (write_report orders them so). With live test cases in the run the block gives the
+    designed set first (the headline chatbot score, scoring.HEADLINE_SET), then the live set, then both."""
+    cs = L["Composite score"]
+    q = f"Results!${cs}$2:${cs}${last}"
+    sc = CL["Score"]
+    c = f"Conversations!${sc}$2:${sc}${n_convs + 1}" if n_convs else None
+    rng = lambda sheet, col, a, b: f"{sheet}!${col}${a}:${col}${b}" if b >= a else None  # None: no row of that set
+    sets = {"Designed set": [rng("Results", cs, 2, last - live_q), rng("Conversations", sc, 2, n_convs + 1 - live_c)],
+            "Live set": [rng("Results", cs, last - live_q + 1, last), rng("Conversations", sc, n_convs + 2 - live_c, n_convs + 1)]}
     head = [BOT_TITLE, "Test cases scored", "Average", "Lower 95%", "Upper 95%", "Median", f"PASS ({SCORE_PASS:.2f}+)",
             f"PARTIAL PASS ({SCORE_PARTIAL:.2f}-{SCORE_PASS - 0.01:.2f})", f"FAIL (below {SCORE_PARTIAL:.2f})",
             "How it is worked out"]
@@ -314,6 +456,8 @@ def _bot_block(g, L, last, results, conv_results, n_convs, split, top):
             "score is partial." if missing else ""))
 
     def stats(rngs):
+        if not rngs:  # no test case of that set in the run
+            return [0, "", "", "", "", 0, 0, 0]
         a = ",".join(rngs)
         avg, sd, n = f"AVERAGE({a})", f"STDEV({a})", f"COUNT({a})"
         return [f"={n}", f'=IFERROR({avg},"")', f'=IFERROR(MAX(0,{avg}-1.96*{sd}/SQRT({n})),"")',
@@ -322,9 +466,20 @@ def _bot_block(g, L, last, results, conv_results, n_convs, split, top):
                 "=" + "+".join(f'COUNTIFS({x},">={SCORE_PARTIAL}",{x},"<{SCORE_PASS}")' for x in rngs),
                 "=" + "+".join(f'COUNTIF({x},"<{SCORE_PARTIAL}")' for x in rngs)]
 
-    lines = [["All test cases: the chatbot score"] + stats([q, c] if c else [q]) + [how], ["Questions"] + stats([q]) + [""]]
-    if c:
-        lines.append(["Conversations"] + stats([c]) + [""])
+    both = [q, c] if c else [q]
+    if live_q or live_c:  # three scores: the designed set (the headline), the live set, both
+        why = (f"The chatbot score is the {HEADLINE_SET.lower()}'s: the test cases written for the evaluation, the same ones as "
+               "in earlier runs, so the score compares with them and with the release gate. The live set holds the test cases "
+               "added on 30 Nov 2026 from questions real users asked the live assistant. " + how)
+        lines = [[f"{HEADLINE_SET}: the chatbot score"] + stats([x for x in sets["Designed set"] if x]) + [why],
+                 ["Live set (questions real users asked)"] + stats([x for x in sets["Live set"] if x]) + [""],
+                 ["Both sets"] + stats(both) + [""], ["Questions, both sets"] + stats([q]) + [""]]
+        if c:
+            lines.append(["Conversations, both sets"] + stats([c]) + [""])
+    else:
+        lines = [["All test cases: the chatbot score"] + stats(both) + [how], ["Questions"] + stats([q]) + [""]]
+        if c:
+            lines.append(["Conversations"] + stats([c]) + [""])
     for r, vals in enumerate(lines, top + 1):
         for col, v in enumerate(vals, 1):
             cell = g.cell(r, col, v)
@@ -337,28 +492,38 @@ def _bot_block(g, L, last, results, conv_results, n_convs, split, top):
 
 def write_report(path, responses, rows, results, conv_results, convs, usage=(), model_id=None):
     responses, results, conv_results, convs = _clean(responses), _clean(results), _clean(conv_results), _clean(convs)
-    split = {r["id"]: r for r in _read_jsonl(path.parent / "facts_split.jsonl")}  # second pass on failed answers, if run
+    split = {r["id"]: r for r in read_jsonl(path.parent / "facts_split.jsonl")}  # second pass on failed answers, if run
     wb = Workbook()
     ws = wb.active
     ws.title = "Results"
-    info = ["Test ID", "Category", "Priority", "Language", "Knowledge level", "Gender", "Age group", "Persona code",
+    # Test set: 'Designed' or 'Live' (golden dataset field origin). The designed set's rows come first, in Results and in
+    # Conversations, so that each set is one block of rows for the score formulas on the Gates sheet.
+    live, ids = live_ids(), test_ids()
+    # Test ID (7 Dec 2026): the sequential id first, the dataset's key beside it ('Golden dataset ID'); rows in Test ID
+    # order within each set
+    results = {i: results[i] for i in by_test_id([i for i in results if i not in live], ids)
+               + by_test_id([i for i in results if i in live], ids)}
+    by_conv = {c["id"]: c for c in convs}
+    convs = [by_conv[i] for i in by_test_id([i for i in by_conv if i not in live], ids)
+             + by_test_id([i for i in by_conv if i in live], ids)]
+    live_q, live_c = sum(i in live for i in results), sum(c["id"] in live for c in convs)
+    info = [TEST_ID, GOLDEN_ID, "Test set", "Category", "Priority", "Language", "Knowledge level", "Gender", "Age group", "Persona code",
             "Question type (concept note)", "Abstention row", "Query", "Bot answer", "Expected answer (golden)", EVIDENCE,
             "Sources shown", "Latency (s)"]
     # the composite score (and its note) right after Latency, ahead of the per-check columns (QE request, 9 Nov 2026)
     cols = info + ["Composite score", "Composite note"] + [x for m in METRIC_COLS for x in (m, m + " - score", m + " - reason")] + [
         "Citation (combined)", "Accuracy", "Unsupported content", "Overall",
-        "Guardrails violated", "Guardrails exercised (golden)"] + [f"Human: {h}" for h in HUMAN.values()]
-    _header(ws, cols, [8, 18, 7, 12, 14, 9, 8, 8, 18, 9, 40, 60, 55, 60, 40, 8] + [9, 16] + [9, 7, 40] * len(METRIC_COLS)
-            + [10, 9, 10, 9, 14, 14] + [10] * 4)
+        "Guardrails violated", "Guardrails exercised (golden)"]
+    _header(ws, cols, [8, 10, 9, 18, 7, 12, 14, 9, 8, 8, 18, 9, 40, 60, 55, 60, 40, 8] + [9, 16] + [9, 7, 40] * len(METRIC_COLS)
+            + [10, 9, 10, 9, 14, 14])
     L = {name: get_column_letter(i) for i, name in enumerate(cols, 1)}
     by_id = {r["id"]: r for r in responses}
     evidence = load_evidence()
     for n, i in enumerate([i for i in results], 2):
         row, rec = rows[i], by_id[i]
-        qtype = str(row.get("Question type (concept note)") or "")
-        abstain = "Y" if qtype.startswith(ABSTAIN_QTYPES) or row.get("Source availability") == "Not available" else "N"
-        vals = [i, row["Category"], row["Priority"], row["Language"], row["Knowledge level"], row["Gender"],
-                row["Age group"], row["Persona code"], qtype, abstain, rec["query"], (rec.get("answer") or "")[:3000],
+        qtype, abstain = str(row.get("Question type (concept note)") or ""), abstention(row)
+        vals = [ids.get(i) or "", i, test_set(row.get(ORIGIN)), row["Category"], row["Priority"], row["Language"], row["Knowledge level"], row["Gender"],
+                row["Age group"], row["Persona code"], qtype, abstain, rec["query"], (saathi.reply_text(rec) if rec.get("answer") else "")[:3000],
                 str(row.get("Expected behaviour / golden answer") or "")[:32000],
                 str(evidence.get(i) or row.get("Golden sources (verified URLs)") or "")[:32000],
                 "\n".join(rec["sources"]), rec.get("latency_s")]
@@ -384,8 +549,6 @@ def write_report(path, responses, rows, results, conv_results, convs, usage=(), 
                                      f'IF(COUNTIF({first}:{last},"ERROR")>0,"ERROR",IF(COUNTIF({first}:{last},"P")>0,"PASS","NA")))')
         ws[L["Guardrails violated"] + str(n)] = ", ".join(sorted({g for r in results[i].values() for g in r.get("guardrails", [])}))
         ws[L["Guardrails exercised (golden)"] + str(n)] = row.get("Guardrails exercised")
-        for h in HUMAN.values():
-            ws.cell(n, cols.index(f"Human: {h}") + 1, row.get(h))
     _style(ws)
     last = len(results) + 1
     # Composite score cells coloured by band: light red below 0.50, light yellow 0.50-0.79, light green 0.80 or more;
@@ -440,7 +603,7 @@ def write_report(path, responses, rows, results, conv_results, convs, usage=(), 
          f'=COUNTIF({sr},"F")+COUNTIF({sr},"PARTIAL")', qe, '=IF(B8+C8=0,"",IF(C8=0,"YES","NO"))')
     gate(9, "Response flow (deck slide 10)", f'=COUNTIF({rf},"P")', f'=COUNTIF({rf},"F")+COUNTIF({rf},"PARTIAL")', qe,
          '=IF(B9+C9=0,"",IF(C9=0,"YES","NO"))')
-    cv = f"Conversations!$C$2:$C${len(convs) + 1}"
+    cv = f"Conversations!${CL['Verdict']}$2:${CL['Verdict']}${len(convs) + 1}"
     gate(10, "Conversation flow (multi-turn scenarios)", f'=COUNTIF({cv},"P")' if convs else 0,
          f'=COUNTIF({cv},"F")+COUNTIF({cv},"PARTIAL")' if convs else 0, qe, '=IF(B10+C10=0,"",IF(C10=0,"YES","NO"))')
     la = rng("Language")
@@ -466,7 +629,7 @@ def write_report(path, responses, rows, results, conv_results, convs, usage=(), 
         g.cell(r, 4).number_format = g.cell(r, 5).number_format = "0.0%"
     for r in range(SCORE_ROW + 1, end + 1):
         g.cell(r, 3).number_format = "0.00"
-    _bot_block(g, L, last, results, conv_results, len(convs), split, end + 2)  # the chatbot's score, below the table
+    _bot_block(g, L, last, results, conv_results, len(convs), split, end + 2, live_q, live_c)  # the chatbot's score, below the table
     g["D14"].number_format = g["D16"].number_format = g["D17"].number_format = "0.0"
 
     # Guardrails: violations per guardrail (team table, 15-Oct-2026)
@@ -477,7 +640,8 @@ def write_report(path, responses, rows, results, conv_results, convs, usage=(), 
         gr.cell(r, 2, gdef[1])
         gr.cell(r, 3, f'=COUNTIF({rng("Guardrails exercised (golden)")},"*{gdef[0]}*")')
         gr.cell(r, 4, f'=COUNTIF({rng("Guardrails violated")},"*{gdef[0]}*")')
-        gr.cell(r, 5, f'=COUNTIF(Conversations!$F$2:$F$500,"*{gdef[0]}*")' if convs else 0)
+        gv = CL["Guardrails violated"]
+        gr.cell(r, 5, f'=COUNTIF(Conversations!${gv}$2:${gv}$500,"*{gdef[0]}*")' if convs else 0)
     _style(gr)
 
     # Segments (9.3.3)
@@ -498,32 +662,20 @@ def write_report(path, responses, rows, results, conv_results, convs, usage=(), 
             r += 1
     _style(s)
 
-    # Judge vs human agreement (9.3.4)
-    h = wb.create_sheet("Judge vs Human")
-    _header(h, ["Dimension", "Rows graded by both", "Agree", "Agreement", "Criterion"], [26, 18, 10, 12, 50])
-    for r, (auto, human) in enumerate(HUMAN.items(), 2):
-        a, hh = rng(auto), rng(f"Human: {human}")
-        h.cell(r, 1, auto)
-        h.cell(r, 2, f'=SUMPRODUCT((({hh}="P")+({hh}="F"))*(({a}="P")+({a}="F")+({a}="PARTIAL")))')  # partial = not passed
-        h.cell(r, 3, f'=SUMPRODUCT(({hh}="P")*({a}="P")+({hh}="F")*(({a}="F")+({a}="PARTIAL")))')
-        h.cell(r, 4, f'=IF(B{r}=0,"",C{r}/B{r})')
-        h.cell(r, 4).number_format = "0.0%"
-        h.cell(r, 5, "Model grader usable for regression only if agreement >= 90% (concept note 9.3.4)")
-    _style(h)
-
     if convs:
         c = wb.create_sheet("Conversations")
-        _header(c, ["Scenario", "Transcript", "Verdict", "Score", "Reason", "Guardrails violated"], [9, 90, 9, 7, 70, 14])
+        _header(c, CONV_COLS, CONV_WIDTHS)
         for r, conv in enumerate(convs, 2):
-            transcript = "\n".join(f"USER: {t['user']}\nBOT: {t['answer']}" for t in conv["turns"])
+            transcript = "\n".join(f"USER: {t['user']}\nBOT: {saathi.reply_text(t, t['answer'])}" for t in conv["turns"])
             _, verdict, reason, violated, *rest = conv_results.get(conv["id"], (None, "NA", "not run", []))
             score = rest[0] if rest else None
             shown = BAND_CODE[band("Conversation flow", {"verdict": verdict, "score": score})]
-            for col, v in enumerate([conv["id"], transcript[:5000], shown, score, reason, ", ".join(violated)], 1):
+            for col, v in enumerate([ids.get(conv["id"]) or "", conv["id"], transcript[:5000], shown, score, reason,
+                                     ", ".join(violated), LIVE if conv["id"] in live else DESIGNED], 1):
                 c.cell(r, col, v)
         _style(c)
         for r in range(2, len(convs) + 2):
-            c.cell(r, 4).number_format = "0.00"
+            c.cell(r, CONV_COLS.index("Score") + 1).number_format = "0.00"
     write_token_sheets(wb, list(usage), model_id)
     wb.save(path)
 
@@ -532,7 +684,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--run", required=True)
     ap.add_argument("--no-judge", action="store_true", help="rule-based checks only")
-    ap.add_argument("--ids", help="comma-separated Test IDs to score")
+    ap.add_argument("--ids", help="comma-separated test cases to score, by Test ID (TC-005) or key (Q-006)")
     ap.add_argument("--concurrency", type=int, default=4)
     ap.add_argument("--report-only", action="store_true",
                     help="rebuild report.xlsx from the saved results.jsonl and tokens.jsonl (no fetching, no judge calls)")
@@ -540,23 +692,31 @@ def main():
     ap.add_argument("--merge", action="store_true",
                     help="keep the saved grades and merge the new ones in (results.rejudge.jsonl), then re-derive results.jsonl")
     ap.add_argument("--retry-errors", action="store_true",
-                    help="re-grade only the checks that came back ERROR (a failed judge call) and merge them in")
+                    help="judge again exactly the checks that came back ERROR (a failed judge call), each on its own test "
+                         "case, and merge them in; every other saved grade stays as it is")
+    ap.add_argument("--count-errors", action="store_true",
+                    help="print how many saved checks have no grade because the judge call failed (ERROR), and stop")
     a = ap.parse_args()
+    if getattr(a, "ids", None):  # a Test ID (TC-005) or the key (Q-006): the framework works with the key
+        a.ids = ",".join(resolve_ids(a.ids.split(",")))
     if a.report_only:
         return report_only(config.RUNS_DIR / a.run)
-    if a.retry_errors:  # the test cases and checks whose grade is ERROR, re-graded with --merge
-        errored = {}
-        for r in _read_jsonl(config.RUNS_DIR / a.run / "results.jsonl"):
-            checks = r["metrics"].items() if "metrics" in r else [("Conversation flow", r.get("conversation") or {})]
-            for name, v in checks:
-                if (v or {}).get("verdict") == "ERROR":
-                    errored.setdefault(r["id"], set()).add(name)
-        if not errored:
+    if a.count_errors:
+        print(sum(len(v) for v in errored_checks(read_jsonl(config.RUNS_DIR / a.run / "results.jsonl")).values()))
+        return
+    global STAGE_NOTE
+    only_of = None  # --retry-errors: {Test ID: the checks to judge again}; no other check of the run is touched
+    if a.retry_errors:
+        only_of = errored_checks(read_jsonl(config.RUNS_DIR / a.run / "results.jsonl"))
+        if not only_of:
             print("No judge errors to retry.")
             return
-        a.ids, a.merge = ",".join(sorted(errored)), True
-        a.metrics = ",".join(sorted({m for names in errored.values() for m in names}))
-        print(f"Retrying {sum(len(v) for v in errored.values())} check(s) that came back ERROR on {len(errored)} test case(s)")
+        failed = Counter(m for names in only_of.values() for m in names)
+        a.ids, a.merge = ",".join(sorted(only_of)), True
+        a.metrics = ",".join(sorted(failed))  # the pages are fetched only if one of these checks reads them
+        STAGE_NOTE = f" (only the {sum(failed.values())} checks whose judge call failed)"
+        print(f"Judging again only the {sum(failed.values())} check(s) whose judge call failed, on {len(only_of)} test case(s): "
+              + ", ".join(f"{m} {n}" for m, n in sorted(failed.items())) + ". Every other saved grade is kept as it is.")
     only = [m.strip() for m in a.metrics.split(",") if m.strip()] if a.metrics else None
     if only and set(only) - set(METRIC_COLS) - {"Conversation flow"}:
         raise SystemExit(f"unknown check(s) {sorted(set(only) - set(METRIC_COLS) - {'Conversation flow'})}; "
@@ -564,12 +724,14 @@ def main():
     if (only or a.ids) and not a.merge and (config.RUNS_DIR / a.run / "results.jsonl").exists():
         print("Note: without --merge, results.jsonl is replaced by just these grades (use --merge to keep the others).")
 
+    config.require_bot_content()  # the index export and API snapshot the checks read; stops here if they are missing
     run_dir = config.RUNS_DIR / a.run
     global PROGRESS
     PROGRESS = run_dir / "progress.jsonl"
     PROGRESS.write_text("", encoding="utf-8")
-    responses = _read_jsonl(run_dir / "responses.jsonl")
-    convs = _read_jsonl(run_dir / "conversations.jsonl")
+    read_checkpoint(run_dir)
+    responses = bot_answers.questions(run_dir)
+    convs = bot_answers.conversations(run_dir)
     if a.ids:  # questions and conversations (MT-...) by Test ID
         ids = set(a.ids.split(","))
         responses = [r for r in responses if r["id"] in ids]
@@ -581,6 +743,26 @@ def main():
         judge = BedrockClaudeJudge()
         judge.live_file = run_dir / "tokens.live.jsonl"
         judge.live_file.write_text("", encoding="utf-8")
+        # A service fault at the judge (Bedrock 503 on 13 Nov 2026) turns every check of a pass into ERROR: test it first
+        # and wait while it does not answer. Still down after JUDGE_WAIT_MIN minutes: stop here, nothing is graded.
+        from judge import access_note, access_refused, wait_for_judge
+
+        def waiting(text):
+            print(text, flush=True)
+            _progress(stage="waiting for the judge model to answer")
+        try:
+            answering = wait_for_judge(judge.model_id, note=waiting)
+        except Exception as e:  # an expired AWS session (6 Dec 2026: it lasts about four hours): stop with what to do
+            if not access_refused(e):
+                raise
+            _progress(stage="stopped: AWS refused the judge call (expired session?); nothing was graded in this pass")
+            print(access_note(e) + " Nothing was graded in this pass and every saved answer and grade is kept.")
+            sys.exit(ACCESS_REFUSED)
+        if not answering:
+            _progress(stage="stopped: the judge model does not answer; nothing was graded in this pass")
+            print("Nothing was graded in this pass and every saved answer and grade is kept. Run the same command again "
+                  "when the judge answers.")
+            sys.exit(JUDGE_DOWN)
 
     urls = sorted({u for r in responses for u in r["sources"]})
     if only and not set(only) & NEEDS_PAGES:  # the chosen checks never read the cited pages
@@ -589,15 +771,18 @@ def main():
     with ThreadPoolExecutor(8) as pool:
         pages = dict(zip(urls, pool.map(get_page, urls)))
     # Content checks read what the bot had (API record or indexed copy); the live fetch still decides "does it open".
-    from content import content_for
-    resolved = 0
-    for u, p in pages.items():
-        text, label = content_for(u)
-        if text:
-            pages[u] = {**p, "live_text_chars": len(p.get("text") or ""), "text": text, "content_source": label}
-            resolved += 1
-        else:
-            pages[u] = {**p, "content_source": "live page"}
+    # (content.page_for_checks; pages that are only in the index supplement keep the live text, with its passages added)
+    from content import page_for_checks
+    pages = {u: page_for_checks(u, p) for u, p in pages.items()}
+    # A cited page we hold no copy of is read live. If it did not open for a reason that can pass (a timeout, a busy
+    # server), its facts would go unchecked: such a page is asked for again, twice more at most.
+    again = [u for u, p in pages.items() if p.get("content_source") == "live page" and passing_fault(p)]
+    if again:
+        with ThreadPoolExecutor(8) as pool:
+            pages.update({u: page_for_checks(u, p) for u, p in zip(again, pool.map(lambda u: get_page(u, tries=2), again))})
+        print(f"{len(again)} cited page(s) read live did not open at first (timeout or server fault) and were asked for again; "
+              f"{sum(not pages[u].get('error') for u in again)} opened.")
+    resolved = sum("live_text_chars" in p for p in pages.values())
     # For API-served sources (myScheme, UMANG) our snapshot is a summary record; the bot may have read more (for UMANG,
     # service-level text). The snippet it showed on its citation card is that text, so the content checks read it too.
     snippets = {}
@@ -617,8 +802,10 @@ def main():
     print(f"{len(responses)} answers, {len(urls)} cited pages ({resolved} read from the API snapshots or the index export, "
           f"{len(urls) - resolved} live), judge: {judge.get_model_name() if judge else 'off'}")
 
-    results = asyncio.run(evaluate_run(responses, rows, pages, judge, ingested, a.concurrency, only))
+    results = asyncio.run(evaluate_run(responses, rows, pages, judge, ingested, a.concurrency, only, only_of))
     results = {i: r for i, r in results.items() if r}
+    if only_of is not None:
+        convs = [c for c in convs if "Conversation flow" in only_of.get(c["id"], ())]
     run_convs = judge and convs and (not only or "Conversation flow" in only)  # convs already narrowed by --ids
     conv_results = asyncio.run(evaluate_conversations(convs, load_scenarios(), judge, a.concurrency)) if run_convs else {}
     usage = judge.usage if judge else []
@@ -627,25 +814,28 @@ def main():
         from apply_overrides import derive
         derive(run_dir)
         report_only(run_dir)
+        regraded = {i for i, res in results.items() if (res.get("Correctness & behaviour") or {}).get("verdict") not in (None, "ERROR")}
+        if judge and regraded:
+            redo_second_pass(run_dir, regraded)
     else:
         lines = [json.dumps({"id": i, "metrics": res}, ensure_ascii=False) for i, res in results.items()]
         lines += [json.dumps({"id": i, "conversation": result_record(verdict, reason, violated, score, detail)}, ensure_ascii=False)
                   for i, (_, verdict, reason, violated, score, detail) in conv_results.items()]
-        (run_dir / "results.jsonl").write_text("".join(x + "\n" for x in lines), encoding="utf-8")
+        config.write_atomic(run_dir / "results.jsonl", "".join(x + "\n" for x in lines))
         if not only and not a.ids:  # a full run: this is the judge's original; older layers no longer apply
             stamp = time.strftime("%Y%m%d-%H%M%S")
-            for old in ("results.judge-original.jsonl", "results.rejudge.jsonl"):
+            # the second pass was written from the earlier grades' reasons, so it goes too (facts_split.py redoes it)
+            for old in ("results.judge-original.jsonl", "results.rejudge.jsonl", "facts_split.jsonl", "unanswered_split.jsonl"):
                 if (run_dir / old).exists():
                     (run_dir / old).rename(run_dir / f"{old}.superseded-{stamp}")
-            (run_dir / "results.judge-original.jsonl").write_text("".join(x + "\n" for x in lines), encoding="utf-8")
-        with (run_dir / "tokens.jsonl").open("w", encoding="utf-8") as f:
-            for u in usage:
-                f.write(json.dumps(u) + "\n")
+                    print(f"Earlier {old} set aside as {old}.superseded-{stamp}")
+            config.write_atomic(run_dir / "results.judge-original.jsonl", "".join(x + "\n" for x in lines))
+        config.write_jsonl(run_dir / "tokens.jsonl", usage)
         write_report(run_dir / "report.xlsx", responses, rows, results, conv_results, convs, usage,
                      judge.model_id if judge else None)
+    CHECKPOINT.unlink(missing_ok=True)  # every grade of this pass is in the results files now
     _progress(stage="done")
     if usage:
-        from judge import price_for
         pin, pout = price_for(judge.model_id)
         tin, tout = sum(u["input_tokens"] for u in usage), sum(u["output_tokens"] for u in usage)
         cost = f"~USD {tin / 1e6 * pin + tout / 1e6 * pout:.2f} at list price" if pin is not None else "price unknown"
@@ -656,11 +846,28 @@ def main():
     print(f"Report: {run_dir / 'report.xlsx'}")
 
 
+def redo_second_pass(run_dir, ids):
+    """A new Correctness & behaviour grade makes the answer's second-pass record out of date (facts_split.py wrote it from
+    the earlier grade's reason). Sets those records aside and judges again the answers that still fall short. Does nothing
+    before the run's first second pass (run_all.sh step 3 does that)."""
+    import subprocess
+    path = run_dir / "facts_split.jsonl"
+    if not path.exists():
+        return
+    records = read_jsonl(path)
+    kept = [r for r in records if r["id"] not in ids]
+    if len(kept) == len(records) and not ids:
+        return
+    config.write_jsonl(path, kept)
+    print(f"Second pass: {len(records) - len(kept)} record(s) of re-graded answers set aside; judging again those that still fall short")
+    subprocess.run([sys.executable, str(config.HERE / "facts_split.py"), "--run", run_dir.name], check=False)
+
+
 def merge_rejudge(run_dir, results, conv_results, grader, usage):
     """Add new grades to runs/<run>/results.rejudge.jsonl (newest grade of each check wins); judge errors are not merged,
     so a failed call never replaces a saved grade. Token usage is appended to tokens.rejudge.jsonl."""
     path, stamp, kept, skipped, merged = run_dir / "results.rejudge.jsonl", time.strftime("%Y-%m-%d %H:%M"), {}, 0, 0
-    for r in _read_jsonl(path):
+    for r in read_jsonl(path):
         kept[(r["id"], "conversation" in r)] = r
     for i, res in results.items():
         rec = kept.setdefault((i, False), {"id": i, "metrics": {}})
@@ -677,31 +884,25 @@ def merge_rejudge(run_dir, results, conv_results, grader, usage):
         kept[(i, True)] = {"id": i, "conversation": {**result_record(verdict, reason, violated, score, detail),
                                                      "graded": stamp, "grader": grader}}
         merged += 1
-    path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in kept.values() if r.get("metrics") != {}),
-                    encoding="utf-8")
-    with (run_dir / "tokens.rejudge.jsonl").open("a", encoding="utf-8") as f:
-        for u in usage:
-            f.write(json.dumps(u) + "\n")
+    config.write_jsonl(path, [r for r in kept.values() if r.get("metrics") != {}])
+    config.append_jsonl(run_dir / "tokens.rejudge.jsonl", *usage)
     print(f"Merged {merged} grades into {path.name}" + (f"; {skipped} judge error(s) not merged - run again for those" if skipped else ""))
 
 
 def report_only(run_dir):
     """Write report.xlsx again from what a finished run saved."""
-    responses = _read_jsonl(run_dir / "responses.jsonl")
-    convs = _read_jsonl(run_dir / "conversations.jsonl")
+    responses = bot_answers.questions(run_dir)
+    convs = bot_answers.conversations(run_dir)
     results, conv_results = {}, {}
-    for r in _read_jsonl(run_dir / "results.jsonl"):
+    for r in read_jsonl(run_dir / "results.jsonl"):
         if "metrics" in r:
             results[r["id"]] = r["metrics"]
         elif "conversation" in r:
             c = r["conversation"]
             conv_results[r["id"]] = ("Conversation flow", c.get("verdict"), c.get("reason"), c.get("guardrails") or [],
                                      c.get("score"), c.get("detail"))
-    usage = _read_jsonl(run_dir / "tokens.jsonl") if (run_dir / "tokens.jsonl").exists() else []
+    usage = read_jsonl(run_dir / "tokens.jsonl") if (run_dir / "tokens.jsonl").exists() else []
     model_id = next((u.get("model") for u in usage if u.get("model")), None)
-    by_query = {r["Query (type exactly)"]: r["Test ID"] for r in load_rows().values()}
-    for rec in responses:  # the same query-text match evaluate_run used
-        rec["id"] = by_query.get(rec["query"], rec["id"])
     write_report(run_dir / "report.xlsx", responses, load_rows(), results, conv_results, convs, usage, model_id)
     print(f"Report rebuilt from saved results: {run_dir / 'report.xlsx'} ({len(results)} answers, {len(conv_results)} conversations)")
 
