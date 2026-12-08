@@ -1,6 +1,6 @@
 """Split the questions the bot did not answer into content gaps vs retrieval and answer-generation failures.
 
-Uses facts_split.jsonl (facts = "not answered"), the workbook's expected source domain, and the pages the bot says it
+Uses facts_split.jsonl (facts = "not answered"), the golden dataset's expected source domain, and the pages the bot says it
 read before replying ("Reading N sources", sources_checked). No judge calls. Groups:
   Read the expected site, no answer     - the bot retrieved pages from the expected (crawled) site and still fell back
   Expected site not retrieved           - the expected site is crawled, but the bot read no page from it
@@ -20,12 +20,13 @@ from concurrent.futures import ThreadPoolExecutor
 from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
 
+import bot_answers
 import config
 from facts_split import BOLD, FONT, NOTE, TITLE, WRAP, _head
-from metrics import DEVANAGARI_DIGITS, _readable, norm_url
-from pages import bare, get_page, host_class, ingested_domains  # bare comes from ../check_sources.py
-from run_eval import _read_jsonl
-from workbook import load_rows
+from pages import DEVANAGARI_DIGITS, _readable, bare, get_page, host_class, ingested_domains, norm_url
+from config import read_jsonl
+import golden_set as G
+from golden_set import load_rows
 
 GROUPS = ["Read the expected site, no answer", "Expected site not retrieved", "Needs service data (DB/API)",
           "No expected source"]
@@ -61,9 +62,8 @@ def main():
     a = ap.parse_args()
     run_dir = config.RUNS_DIR / a.run
     rows, ingested = load_rows(), ingested_domains()
-    by_query = {r["Query (type exactly)"]: r["Test ID"] for r in rows.values()}
-    responses = {by_query.get(r["query"], r["id"]): r for r in _read_jsonl(run_dir / "responses.jsonl")}
-    split = {r["id"]: r for r in _read_jsonl(run_dir / "facts_split.jsonl")}
+    responses = {r["id"]: r for r in bot_answers.questions(run_dir)}
+    split = {r["id"]: r for r in read_jsonl(run_dir / "facts_split.jsonl")}
     todo = sorted(i for i, s in split.items() if s["facts"] == "not answered")
 
     urls = sorted({p["url"] for i in todo for s in responses[i].get("sources_checked") or [] for p in s.get("pages", [])})
@@ -120,20 +120,27 @@ def write_sheet(run_dir, rows, out):
     ws["A2"].font = NOTE
     first = 14  # detail table header row
     last = first + len(out)
+    # the detail table's columns (Test ID and the dataset's key first, 7 Dec 2026); the formulas find them by name
+    cols = [G.TEST_ID, G.GOLDEN_ID, "Priority", "Language", "Group", "Expected site", "Expected site crawled", "Pages read",
+            "Pages read from expected site", "Golden page read", "Key figures in golden", "Found on pages read",
+            "Figures found", "Bot reply kind", "Category", "Sites the bot read"]
+    L = {name: get_column_letter(n) for n, name in enumerate(cols, 1)}
 
-    def rng(col):
+    def rng(name):
+        col = L[name]
         return f"${col}${first + 1}:${col}${last}"
 
     _head(ws, 4, ["Group", "All", "P0", "P1", "P2", "Golden figures all on pages read", "Some", "None found"],
           [36, 9, 9, 9, 9, 16, 9, 10])
     for r, g in enumerate(GROUPS, 5):
         ws.cell(r, 1, g)
-        ws.cell(r, 2, f'=COUNTIF({rng("D")},$A{r})')
+        grp, kf, ff = rng("Group"), rng("Key figures in golden"), rng("Figures found")
+        ws.cell(r, 2, f'=COUNTIF({grp},$A{r})')
         for c, p in ((3, "P0"), (4, "P1"), (5, "P2")):
-            ws.cell(r, c, f'=COUNTIFS({rng("D")},$A{r},{rng("B")},"{p}")')
-        ws.cell(r, 6, f'=COUNTIFS({rng("D")},$A{r},{rng("J")},">0",{rng("L")},"all")')
-        ws.cell(r, 7, f'=COUNTIFS({rng("D")},$A{r},{rng("L")},"some")')
-        ws.cell(r, 8, f'=COUNTIFS({rng("D")},$A{r},{rng("L")},"none")')
+            ws.cell(r, c, f'=COUNTIFS({grp},$A{r},{rng("Priority")},"{p}")')
+        ws.cell(r, 6, f'=COUNTIFS({grp},$A{r},{kf},">0",{ff},"all")')
+        ws.cell(r, 7, f'=COUNTIFS({grp},$A{r},{ff},"some")')
+        ws.cell(r, 8, f'=COUNTIFS({grp},$A{r},{ff},"none")')
     ws.cell(9, 1, "Total")
     for c in range(2, 9):
         col = get_column_letter(c)
@@ -142,22 +149,23 @@ def write_sheet(run_dir, rows, out):
                  "the bot read means the answer was in front of it.")
     ws["A10"].font = NOTE
     ws["A11"] = "Read the expected site but the exact golden page was not among the pages read:"
-    ws["F11"] = f'=COUNTIFS({rng("D")},A5,{rng("I")},"N")'
+    ws["F11"] = f'=COUNTIFS({rng("Group")},A5,{rng("Golden page read")},"N")'
 
-    cols = ["Test ID", "Priority", "Language", "Group", "Expected site", "Expected site crawled", "Pages read",
-            "Pages read from expected site", "Golden page read", "Key figures in golden", "Found on pages read",
-            "Figures found", "Bot reply kind", "Category", "Sites the bot read"]
     _head(ws, first, cols)
-    for c, w in enumerate([8, 7, 12, 30, 22, 9, 7, 9, 8, 8, 8, 9, 10, 18, 60], 1):
+    for c, w in enumerate([8, 10, 7, 12, 30, 22, 9, 7, 9, 8, 8, 8, 9, 10, 18, 60], 1):
         ws.column_dimensions[get_column_letter(c)].width = max(ws.column_dimensions[get_column_letter(c)].width or 0, w)
+    tc = G.test_ids()
+    by_id = {r["id"]: r for r in out}
+    out = [by_id[i] for i in G.by_test_id(by_id, tc)]
     for n, r in enumerate(out, first + 1):
         row = rows[r["id"]]
-        vals = [r["id"], row["Priority"], row["Language"], r["group"], r["expected"], r["expected_crawled"], r["pages_read"],
+        vals = [tc.get(r["id"]) or "", r["id"], row["Priority"], row["Language"], r["group"], r["expected"], r["expected_crawled"], r["pages_read"],
                 r["expected_site_pages_read"], r["golden_page_read"], r["key_figures"], r["figures_on_pages_read"], None,
                 r["bot_reply"], row["Category"], r["sites_read"]]
         for c, v in enumerate(vals, 1):
             ws.cell(n, c, v)
-        ws.cell(n, 12, f'=IF(J{n}=0,"n/a",IF(K{n}=J{n},"all",IF(K{n}>0,"some","none")))')
+        k, f = f'{L["Key figures in golden"]}{n}', f'{L["Found on pages read"]}{n}'
+        ws.cell(n, cols.index("Figures found") + 1, f'=IF({k}=0,"n/a",IF({f}={k},"all",IF({f}>0,"some","none")))')
     for r in ws.iter_rows(min_row=5):
         for cell in r:
             if cell.font != BOLD and cell.row != 10:

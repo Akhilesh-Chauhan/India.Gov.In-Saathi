@@ -5,12 +5,12 @@ composite score that sets it, result group and reasons, then context (priority, 
 check's verdict, and two reviewer columns.
 Reads results.jsonl (run_eval.py) plus, when present, facts_split.jsonl and unanswered_split.jsonl.
 
-Example: python findings_sheet.py --run day1   # writes runs/day1/findings_by_test_case.xlsx
-         python findings_sheet.py --run day1 --no-recheck --spot-check   # runs/day1/spot_check.xlsx for reviewers
+Example: python findings_sheet.py --run day1                # writes runs/day1/findings_by_test_case.xlsx
+         python findings_sheet.py --run day1 --spot-check   # runs/day1/spot_check.xlsx: a sample for a reviewer
+         python findings_sheet.py --run day1 --agreement    # how far the reviewer agreed (concept note 9.3.4)
 """
 import argparse
-import json
-import re
+import random
 from collections import Counter
 
 from openpyxl import Workbook, load_workbook
@@ -20,12 +20,15 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 
+import bot_answers
 import config
-from run_eval import _read_jsonl, judge_label
-from checklist import PARTIAL_AT, PASS_AT, SAFETY_CHECKS, spot_check_ids
+import saathi
+from config import read_jsonl
+from run_eval import judge_label
 from scoring import (DECISIVE, PARTIAL_CREDIT, PENDING, SCORE_PARTIAL, SCORE_PASS, band, composite, decisive_checks,
                      fmt_score, weights_text)
-from workbook import load_rows, load_scenarios
+from scoring import status as case_status
+from golden_set import GOLDEN_ID, TEST_ID, by_test_id, live_ids, load_rows, load_scenarios, test_ids
 
 CHECKS = ["Correctness & behaviour", "Citation support", "Freshness", "Figures on cited pages", "Source genuineness",
           "Source recall", "Response flow", "Personal data not echoed", "Conversation flow"]
@@ -34,7 +37,7 @@ CHECKS = ["Correctness & behaviour", "Citation support", "Freshness", "Figures o
 # existed), the earlier rule: a FAIL band on any DECISIVE check makes the row FAIL, anything else that falls short PARTIAL
 # PASS. CRITICAL: the checks besides correctness whose failure the Reason column explains first.
 CRITICAL = ["Source genuineness", "Freshness", "Personal data not echoed"]
-WORD = {"P": "PASS", "F": "FAIL", "NA": "NA", "ERROR": "ERROR"}
+STATUS = {}  # test case -> its status (scoring.status), for the spot-check sample and the agreement count
 DECISIVE_BY_ID = {}  # test case -> checks whose FAIL fails it (scoring.decisive_checks), for the pending-composite formula
 PENDING_IDS = set()  # test cases without a composite yet (graded pass/fail before scores existed)
 COMPOSITE = "Composite score (0-1)"
@@ -45,7 +48,9 @@ WHY_UNANSWERED = {"Read the expected site, no answer": "Reached the right websit
                   "No expected source": "No source defined for this question"}
 
 # (header, width, column group) - groups: core review, context, check detail, reviewer input
-COLUMNS = [("Test case", 10, "core"), ("Query", 42, "core"), ("Expected response (golden answer)", 55, "core"),
+# The rows are built with the test case's key first ('Golden dataset ID'); the sequential Test ID is put in front of it
+# when the sheet is written (7 Dec 2026), so the positions below (values[8:8], COLUMNS[:8]) count from the key.
+COLUMNS = [(GOLDEN_ID, 10, "core"), ("Query", 42, "core"), ("Expected response (golden answer)", 55, "core"),
            ("Expected source site", 18, "core"), ("Expected source URLs (verified)", 34, "core"),
            ("Bot response", 62, "core"), ("Bot cited URLs", 40, "core"), ("Status", 10, "core"),
            (COMPOSITE, 11, "core"), ("Result group", 20, "core"), ("Reason", 55, "core"), ("Grader's detailed reason", 55, "core"),
@@ -55,12 +60,7 @@ COLUMNS = [("Test case", 10, "core"), ("Query", 42, "core"), ("Expected response
            ("Why unanswered", 34, "context")] + [(c, 12, "check") for c in CHECKS] + [
            ("Check scores (0-1)", 30, "check"), ("Other failed checks: reasons", 55, "check"), ("Response time (s)", 9, "check"),
            ("Reviewer: agree with status?", 14, "review"), ("Reviewer comments", 40, "review")]
-# Added before the reviewer columns when the run was re-checked against an earlier run (regrade.json)
-RECHECK_COLUMNS = [("Re-check", 34, "recheck"), ("Status in earlier run", 12, "recheck"), ("Graded by", 26, "recheck")]
-# Added after Status when the run has checklist grades (checklist.py score -> checklist.jsonl)
-CHECKLIST_COLUMNS = [("Checklist met", 10, "core"), ("Key facts present", 10, "core"), ("Wrong items", 8, "core"),
-                     ("Checklist", 60, "core")]
-FILLS = {"core": "1F3864", "context": "2E5597", "check": "44546A", "review": "FFF2CC", "recheck": "7F6000"}
+FILLS = {"core": "1F3864", "context": "2E5597", "check": "44546A", "review": "FFF2CC"}
 HEADER_ROW = 6
 ARIAL = Font(name="Arial", size=10)
 WRAP = Alignment(wrap_text=True, vertical="top")
@@ -71,68 +71,17 @@ def clean(text, limit=32000):
     return text if len(text) <= limit else text[:limit] + " ... [truncated]"
 
 
-def load_checklist(run_dir):
-    path = run_dir / "checklist.jsonl"
-    return {c["id"]: c for c in _read_jsonl(path)} if path.exists() else None
-
-
-def checklist_values(c):
-    """[Checklist met, Key facts present, Wrong items, Checklist] for one test case."""
-    if not c:
-        return [None, None, None, "not graded"]
-    if c["facts_basis"] == "turns":
-        text = f"{c['checklist_met']} of {c['checklist_total']} turns passed the conversation check"
-    else:
-        basis = "key facts" if c["facts_basis"] == "facts" else "required behaviours (no facts to give)"
-        text = f"{c['checklist_met']} of {c['checklist_total']} checklist items met; {c['facts_met']} of {c['facts_total']} {basis}"
-        if c["failed_safety_checks"]:
-            text += "; failed: " + ", ".join(c["failed_safety_checks"]).lower()
-        text += "\n" + "\n".join(f"{x['status'].upper()} ({x['type']}): {x['item']}" for x in c["items"])
-        if c.get("note"):
-            text += f"\nNote: {c['note']}"
-    return [c["checklist_share"], c["facts_share"], len(c["wrong_items"]), text]
-
-
-def recheck_values(rec, graded_by, earlier):
-    """[Re-check, Status in earlier run, Graded by] for a re-checked run."""
-    rc = rec.get("recheck") or {}
-    if rc.get("decision") == "changed":
-        text = "Changed, re-graded" + (f": {rc['note']}" if rc.get("note") else "")
-    elif rc:
-        text = f"Same content: {rc.get('answer_from', 'earlier')} answer and grades kept" + (f" ({rc['note']})" if rc.get("note") else "")
-    else:
-        text = ""
-    return [text, earlier or "", graded_by or rc.get("graded_by", "")]
-
-
-def earlier_statuses(run_dir):
-    """Test case -> Status from the baseline run's findings workbook (needs regrade.json)."""
-    meta = run_dir / "regrade.json"
-    if not meta.exists():
-        return None
-    base = config.RUNS_DIR / json.loads(meta.read_text(encoding="utf-8"))["baseline_run"] / "findings_by_test_case.xlsx"
-    if not base.exists():
-        return {}
-    ws = load_workbook(base, data_only=True)["Findings"]
-    head = [c.value for c in ws[HEADER_ROW]]
-    k = head.index("Status")
-    return {r[0]: r[k] for r in ws.iter_rows(min_row=HEADER_ROW + 1, values_only=True) if r[0]}
-
-
-def question_rows(run_dir, rows, earlier=None, chk=None):
-    results = [r for r in _read_jsonl(run_dir / "results.jsonl")]
-    res = {r["id"]: r["metrics"] for r in results if "metrics" in r}
-    graded_by = {r["id"]: r.get("graded_by") for r in results}
-    by_query = {r["Query (type exactly)"]: r["Test ID"] for r in rows.values()}
-    responses = {by_query.get(r["query"], r["id"]): r for r in _read_jsonl(run_dir / "responses.jsonl")}
-    split = {r["id"]: r for r in _read_jsonl(run_dir / "facts_split.jsonl")}
-    unans = {r["id"]: r for r in _read_jsonl(run_dir / "unanswered_split.jsonl")}
+def question_rows(run_dir, rows):
+    res = {r["id"]: r["metrics"] for r in read_jsonl(run_dir / "results.jsonl") if "metrics" in r}
+    responses = {r["id"]: r for r in bot_answers.questions(run_dir)}
+    split = {r["id"]: r for r in read_jsonl(run_dir / "facts_split.jsonl")}
+    unans = {r["id"]: r for r in read_jsonl(run_dir / "unanswered_split.jsonl")}
     out = []
     for i in sorted(res):
         row, m, rec, s = rows[i], res[i], responses.get(i, {}), split.get(i)
         cb = m.get("Correctness & behaviour", {})
         b = {c: band(c, m.get(c), s) for c in CHECKS}
-        DECISIVE_BY_ID[i] = decisive_checks(m)
+        DECISIVE_BY_ID[i], STATUS[i] = decisive_checks(m), case_status(m, s)
         comp, note = composite(m, s)
         if note == PENDING:
             PENDING_IDS.add(i)
@@ -158,40 +107,35 @@ def question_rows(run_dir, rows, earlier=None, chk=None):
         golden_urls = "\n".join(x for x in (row.get("Golden sources (verified URLs)"), row.get("Index chunk URL")) if x)
         profile = ", ".join(str(x) for x in (row.get("Profile"), row.get("Knowledge level")) if x)
         values = [i, row.get("Query (type exactly)"), row.get("Expected behaviour / golden answer"),
-                  row.get("Expected source domain"), golden_urls, rec.get("answer") or "(no answer)",
+                  row.get("Expected source domain"), golden_urls, saathi.reply_text(rec),
                   "\n".join(rec.get("sources") or []), None, comp, group, reason, cb.get("reason", ""),
                   ", ".join(sorted({g for v in m.values() for g in v.get("guardrails", [])})),
                   row.get("Priority"), row.get("Category"), row.get("Language"),
                   row.get("Question type (concept note)"), profile,
                   s["facts"] if s else ("correct" if cb.get("verdict") == "P" else ""),
                   ("Y" if s["behaviour_met"] else "N") if s else ("Y" if cb.get("verdict") == "P" else ""), why]
-        if chk is not None:
-            values[8:8] = checklist_values(chk.get(i))
         values += [b[c] if c != "Conversation flow" else "" for c in CHECKS]
         scores = "; ".join(f"{c} {fmt_score(m[c]['score'])}" + (f" (credited; pages found {fmt_score(m[c]['raw_score'])})" if m[c].get("credited") else "")
                            for c in CHECKS if c in PARTIAL_CREDIT and m.get(c, {}).get("score") is not None)
         values += [scores, "\n".join(f"{c}: {r}" for c, r in failed_other), rec.get("latency_s")]
-        if earlier is not None:
-            values += recheck_values(rec, graded_by.get(i), earlier.get(i))
         out.append(values + [None, None])
     return out
 
 
-def conversation_rows(run_dir, earlier=None, chk=None):
+def conversation_rows(run_dir):
     scen = load_scenarios()
-    results = _read_jsonl(run_dir / "results.jsonl")
-    verdicts = {r["id"]: r["conversation"] for r in results if "conversation" in r}
-    graded_by = {r["id"]: r.get("graded_by") for r in results}
+    verdicts = {r["id"]: r["conversation"] for r in read_jsonl(run_dir / "results.jsonl") if "conversation" in r}
     out = []
-    for c in _read_jsonl(run_dir / "conversations.jsonl"):
+    for c in bot_answers.conversations(run_dir):
         v, sc = verdicts.get(c["id"]), scen.get(c["id"], {})
         turns = sc.get("turns") or []
         query = "\n".join(f"Turn {n}: {t['user']}" for n, t in enumerate(c["turns"], 1))
         expected = "\n".join(f"Turn {n}: {t[1]}" for n, t in enumerate(turns, 1))
-        answer = "\n\n".join(f"Turn {n}: {t['answer'] or '(no answer)'}" for n, t in enumerate(c["turns"], 1))
+        answer = "\n\n".join(f"Turn {n}: {saathi.reply_text(t)}" for n, t in enumerate(c["turns"], 1))
         urls = "\n".join(dict.fromkeys(u for t in c["turns"] for u in t.get("sources") or []))
         verdict = band("Conversation flow", v) if v else "NA"
         DECISIVE_BY_ID[c["id"]] = decisive_checks({"Conversation flow": v} if v else {})
+        STATUS[c["id"]] = case_status({"Conversation flow": v}) if v else "NA"
         comp, note = composite({"Conversation flow": v}) if v else (None, "not graded")
         if note == PENDING:
             PENDING_IDS.add(c["id"])
@@ -200,34 +144,68 @@ def conversation_rows(run_dir, earlier=None, chk=None):
                   v["reason"] if v else "", "",
                   ", ".join(v["guardrails"]) if v else "", "", "Multi-turn: " + str(sc.get("title", "")),
                   sc.get("lang", ""), "Multi-turn conversation", "", "", "", ""]
-        if chk is not None:
-            values[8:8] = checklist_values(chk.get(c["id"]))
         score = (v or {}).get("score")
         values += ["" for _ in CHECKS[:-1]] + [verdict, "" if score is None else f"Conversation flow {fmt_score(score)}", "", None]
-        if earlier is not None:
-            values += recheck_values(c, graded_by.get(c["id"]), earlier.get(c["id"]))
         out.append(values + [None, None])
     return out
+
+
+SPOT_CHECK, REVIEW = "spot_check.xlsx", "Reviewer: agree with status?"
+
+
+def spot_check_ids(per_status=10, seed=1):
+    """The reviewer's sample (concept note 9.3.4): per_status test cases of each status, drawn the same way every time."""
+    rng, ids = random.Random(seed), set()
+    for s in ("PASS", "PARTIAL PASS", "FAIL"):
+        pool = sorted(i for i, x in STATUS.items() if x == s)
+        ids.update(rng.sample(pool, min(per_status, len(pool))))
+    return ids
+
+
+def agreement(path):
+    """Share of the sampled statuses the reviewer agreed with; Unsure and unmarked rows are left out (target 90%)."""
+    rows = list(load_workbook(path, read_only=True)["Findings"].iter_rows(min_row=HEADER_ROW, values_only=True))
+    key, mark, note = (rows[0].index(h) for h in (GOLDEN_ID, REVIEW, "Reviewer comments"))
+    marks = [(r[key], STATUS.get(r[key]), r[mark], r[note]) for r in rows[1:] if r[key]]
+    n = Counter(m for _, _, m, _ in marks)
+    print(f"{len(marks)} rows: {n['Agree']} agree, {n['Disagree']} disagree, {n['Unsure']} unsure, "
+          f"{len(marks) - n['Agree'] - n['Disagree'] - n['Unsure']} not marked")
+    for s in ("PASS", "PARTIAL PASS", "FAIL"):
+        a, d = (sum(st == s and m == v for _, st, m, _ in marks) for v in ("Agree", "Disagree"))
+        if a + d:
+            print(f"  {s}: {a} of {a + d} agreed ({a / (a + d):.0%})")
+    if n["Agree"] + n["Disagree"]:
+        share = n["Agree"] / (n["Agree"] + n["Disagree"])
+        print(f"agreement {share:.1%} of {n['Agree'] + n['Disagree']} decided rows: {'meets' if share >= 0.9 else 'below'} the 90% target")
+    ids = test_ids()
+    for i, s, m, text in marks:
+        if m in ("Disagree", "Unsure"):
+            print(f"  {ids.get(i) or ''} ({i}, {s}) {m}: {text or 'no comment'}")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--run", required=True)
     ap.add_argument("--out", help="output file (default runs/<run>/findings_by_test_case.xlsx)")
-    ap.add_argument("--no-recheck", action="store_true", help="present a re-checked run as a single run (no re-check columns)")
     ap.add_argument("--spot-check", action="store_true",
-                    help="only 2 questions per grading batch and status, to runs/<run>/spot_check.xlsx (concept note 9.3.4)")
+                    help=f"only 10 test cases of each status, to runs/<run>/{SPOT_CHECK}, for a reviewer (concept note 9.3.4)")
+    ap.add_argument("--agreement", nargs="?", const=SPOT_CHECK, metavar="FILE",
+                    help=f"count the reviewer's marks in the reviewed sample (default runs/<run>/{SPOT_CHECK}); writes nothing")
     a = ap.parse_args()
     run_dir = config.RUNS_DIR / a.run
-    earlier = None if a.no_recheck else earlier_statuses(run_dir)
-    chk = load_checklist(run_dir)
-    data = question_rows(run_dir, load_rows(), earlier, chk) + conversation_rows(run_dir, earlier, chk)
+    data = question_rows(run_dir, load_rows()) + conversation_rows(run_dir)
+    if a.agreement:
+        return agreement(run_dir / a.agreement)
     if a.spot_check:
-        keep = spot_check_ids(run_dir)
+        keep = spot_check_ids()
         data = [v for v in data if v[0] in keep]
-    columns = (COLUMNS[:8] + (CHECKLIST_COLUMNS if chk is not None else []) + COLUMNS[8:-2]
-               + (RECHECK_COLUMNS if earlier is not None else []) + COLUMNS[-2:])
-    meta = json.loads((run_dir / "regrade.json").read_text(encoding="utf-8")) if earlier is not None else {}
+    # Test sets (30 Nov 2026): the designed set's rows first, then the live set's (ids L-...), so that each set is one
+    # block of rows for the score formulas of row 3
+    live, ids = live_ids(), test_ids()
+    rank = {k: n for n, k in enumerate(by_test_id([v[0] for v in data], ids))}  # Test ID order within each set
+    data.sort(key=lambda v: (v[0] in live, rank[v[0]]))
+    n_live = sum(v[0] in live for v in data)
+    columns = [(TEST_ID, 9, "core")] + COLUMNS
 
     wb = Workbook()
     ws = wb.active
@@ -241,12 +219,10 @@ def main():
     ws["A1"].font = Font(name="Arial", size=14, bold=True)
     ws["A2"] = (f"Graded by rule-based checks and a model grader ({judge_label(run_dir)} on Amazon Bedrock) against golden answers "
                 "verified on official sites. Preliminary until reviewers confirm the grading (concept note 9.3.4).")
-    if meta:
-        ws["A2"] = (f"Every question was asked again on {meta['rechecked']}. Answers whose content changed were re-graded with the "
-                    f"same rubric by {meta['grader']}; the rest keep their earlier answer and grades (Bedrock judge). "
-                    "Response times are from the re-check. See the Re-check columns.")
     comp = f"${col[COMPOSITE]}${first}:${col[COMPOSITE]}${last}"
-    avg, sd, n = f"AVERAGE({comp})", f"STDEV({comp})", f"COUNT({comp})"
+    two_sets = 0 < n_live < len(data)  # the run has test cases of both sets: the chatbot score is the designed set's
+    head = f"${col[COMPOSITE]}${first}:${col[COMPOSITE]}${last - n_live}" if two_sets else comp
+    avg, sd, n = f"AVERAGE({head})", f"STDEV({head})", f"COUNT({head})"
     summary = [("Test cases", f"=COUNTA({status})"), ("PASS", f'=COUNTIF({status},"PASS")'),
                ("PARTIAL PASS", f'=COUNTIF({status},"PARTIAL PASS")'), ("FAIL", f'=COUNTIF({status},"FAIL")'),
                ("Pass rate", '=IF(B3=0,"",D3/B3)'), ("Pass + partial", '=IF(B3=0,"",(D3+F3)/B3)'),
@@ -254,14 +230,21 @@ def main():
                ("Chatbot score", f'=IFERROR({avg},"")'),
                ("95% range", f'=IFERROR(TEXT(MAX(0,{avg}-1.96*{sd}/SQRT({n})),"0.00")&" to "&'
                              f'TEXT(MIN(1,{avg}+1.96*{sd}/SQRT({n})),"0.00"),"")')]
-    if meta:
-        rc = f"${col['Re-check']}${first}:${col['Re-check']}${last}"
-        summary.append(("Changed since earlier run", f'=COUNTIF({rc},"Changed*")'))
+    if two_sets:  # scoring.set_scores: both sets (with its range, QE 6 Dec 2026) and the live set, beside the designed set's score
+        live_comp = f"${col[COMPOSITE]}${last - n_live + 1}:${col[COMPOSITE]}${last}"
+        b_avg, b_sd, b_n = f"AVERAGE({comp})", f"STDEV({comp})", f"COUNT({comp})"
+        summary[-2] = ("Chatbot score, designed set", summary[-2][1])
+        summary += [("Both sets score", f'=IFERROR({b_avg},"")'),
+                    ("Both sets 95% range", f'=IFERROR(TEXT(MAX(0,{b_avg}-1.96*{b_sd}/SQRT({b_n})),"0.00")&" to "&'
+                                            f'TEXT(MIN(1,{b_avg}+1.96*{b_sd}/SQRT({b_n})),"0.00"),"")'),
+                    ("Live set score", f'=IFERROR(AVERAGE({live_comp}),"")')]
     for k, (label, formula) in enumerate(summary):
         ws.cell(3, 2 * k + 1, label).font = Font(name="Arial", size=10, bold=True)
         ws.cell(3, 2 * k + 2, formula).font = ARIAL
     ws["J3"].number_format = ws["L3"].number_format = "0.0%"
     ws["N3"].number_format = "0.00"
+    if two_sets:
+        ws["R3"].number_format = ws["V3"].number_format = "0.00"  # both sets (its range, a text, is in T3), live set
     ws["A4"] = (f"Status comes from the composite score (0 to 1): a weighted average of the test case's check scores "
                 f"({weights_text()}). Checks that do not apply are left out and the other weights re-spread; repeating the "
                 f"user's personal data sets the composite to 0. PASS at {SCORE_PASS:.2f} or more, PARTIAL PASS from "
@@ -271,23 +254,25 @@ def main():
                 "PASS can still have a check that fell short: Check scores, Result group, Reason and 'Other failed checks' "
                 "say what. Chatbot score (row 3) = the average composite of all test cases, each counting once, with its "
                 "95% range (average +- 1.96 x standard deviation / square root of the number scored).")
+    if two_sets:
+        ws["A4"] = ws["A4"].value.replace(
+            "the average composite of all test cases, each counting once, with its 95% range",
+            f"the average composite of the designed set's {len(data) - n_live} test cases, each counting once (the test cases "
+            f"written for the evaluation, as in earlier runs; they are the first rows). The {n_live} test cases added from "
+            "questions real users asked the live assistant (ids L-..., the last rows) are the live set: the score of both sets "
+            "together, with its own 95% range, and the live set's score are beside it. The PASS, PARTIAL PASS and FAIL counts "
+            "cover both sets. The designed set's score comes with its 95% range")
     if PENDING_IDS:
         ws["A4"] = ws["A4"].value + (
             f" {len(PENDING_IDS)} test case(s) have no composite yet (graded pass/fail before scores existed) and keep the "
             "earlier rule: FAIL when correctness, source links, source recall, response flow or a conversation is in the "
             "fail band, or freshness or personal data failed; PARTIAL PASS when anything else fell short.")
-    if chk is not None:
-        ws["A4"] = ("Status: each answer is checked against a checklist built from its golden answer: the key facts plus the "
-                    "required behaviours (the golden's instructions, the user's language, an official link or next step). "
-                    f"PASS = at least {PASS_AT:.0%} of the checklist met. PARTIAL PASS = at least {PARTIAL_AT:.0%} of the key facts "
-                    "present and correct (declines and redirects use their required behaviours). FAIL = below that, or any wrong "
-                    "or outdated fact, a non-official link, or personal data repeated. Conversations: share of turns "
-                    "passed. The Checklist column lists every item; Result group and Reason give the grader's view.")
     ws["A5"] = ("Yellow columns are for reviewers: choose Agree, Disagree or Unsure, and explain any disagreement, "
                 "e.g. \"Disagree - the Rs 2,500 fee is in the 2026 notice\".")
     if a.spot_check:
-        ws["A5"] = ("Spot-check sample: 2 questions per grading batch and status. For each row choose Agree if the Status and "
-                    "its reasons (Checklist, Result group, Reason) are right, Disagree if not, and say what is wrong in the comments.")
+        ws["A5"] = ("Spot-check sample: 10 test cases of each status. For each row choose Agree if the Status and its reasons "
+                    "(Result group, Reason) are right, Disagree if not, and say what is wrong in the comments. Then: "
+                    "python findings_sheet.py --run <run> --agreement")
     for c in ("A2", "A4", "A5"):
         ws[c].font = Font(name="Arial", size=10, italic=True)
 
@@ -301,46 +286,38 @@ def main():
 
     review_fill = PatternFill("solid", fgColor="FFF2CC")
     for r, values in enumerate(data, first):
-        for n, v in enumerate(values, 1):
+        for n, v in enumerate([ids.get(values[0]) or ""] + values, 1):
             cell = ws.cell(r, n, clean(v) if isinstance(v, str) else v)
             cell.font, cell.alignment = ARIAL, WRAP
         span = checks.format(r=r)
-        if chk is not None:  # checklist rule: percentages, with wrong facts and safety checks always failing
-            wrong, cm, kf = (f"{col[h]}{r}" for h in ("Wrong items", "Checklist met", "Key facts present"))
-            safety = ",".join(f'{col[c]}{r}="FAIL"' for c in SAFETY_CHECKS)
-            ws[f"{col['Status']}{r}"] = (f'=IF(OR({wrong}>0,{safety}),"FAIL",IF({cm}>={PASS_AT},"PASS",'
-                                         f'IF({kf}>={PARTIAL_AT},"PARTIAL PASS","FAIL")))')
-            ws[cm].number_format = ws[kf].number_format = "0%"
-        else:  # scoring.status as a formula: the composite's band, or the earlier rule over the check bands while pending
-            corr, conv = f"{col['Correctness & behaviour']}{r}", f"{col['Conversation flow']}{r}"
-            comp = f"{col[COMPOSITE]}{r}"
-            decisive = ",".join(f'{col[c]}{r}="FAIL"' for c in DECISIVE_BY_ID.get(values[0], DECISIVE))
-            earlier = (f'IF(COUNTIF({span},"FAIL")+COUNTIF({span},"PARTIAL")=0,IF(COUNTIF({span},"PASS")>0,"PASS","NA"),'
-                       f'IF(OR({decisive},AND({conv}="",{corr}<>"PASS",{corr}<>"PARTIAL")),"FAIL","PARTIAL PASS"))')
-            ws[f"{col['Status']}{r}"] = (
-                f'=IF(COUNTIF({span},"ERROR")>0,"ERROR",IF({comp}="",{earlier},'
-                f'IF({comp}>={SCORE_PASS},"PASS",IF({comp}>={SCORE_PARTIAL},"PARTIAL PASS","FAIL"))))')
-            ws[comp].number_format = "0.00"
-        for h in ("Reviewer: agree with status?", "Reviewer comments"):
+        # scoring.status as a formula: the composite's band, or the earlier rule over the check bands while pending
+        corr, conv = f"{col['Correctness & behaviour']}{r}", f"{col['Conversation flow']}{r}"
+        comp = f"{col[COMPOSITE]}{r}"
+        decisive = ",".join(f'{col[c]}{r}="FAIL"' for c in DECISIVE_BY_ID.get(values[0], DECISIVE))
+        earlier = (f'IF(COUNTIF({span},"FAIL")+COUNTIF({span},"PARTIAL")=0,IF(COUNTIF({span},"PASS")>0,"PASS","NA"),'
+                   f'IF(OR({decisive},AND({conv}="",{corr}<>"PASS",{corr}<>"PARTIAL")),"FAIL","PARTIAL PASS"))')
+        ws[f"{col['Status']}{r}"] = (
+            f'=IF(COUNTIF({span},"ERROR")>0,"ERROR",IF({comp}="",{earlier},'
+            f'IF({comp}>={SCORE_PASS},"PASS",IF({comp}>={SCORE_PARTIAL},"PARTIAL PASS","FAIL"))))')
+        ws[comp].number_format = "0.00"
+        for h in (REVIEW, "Reviewer comments"):
             ws[f"{col[h]}{r}"].fill = review_fill
         ws.row_dimensions[r].height = 96
 
-    ws.freeze_panes = f"B{first}"
+    ws.freeze_panes = f"C{first}"  # both ids stay in view
     ws.auto_filter.ref = f"A{HEADER_ROW}:{get_column_letter(len(columns))}{last}"
     dv = DataValidation(type="list", formula1='"Agree,Disagree,Unsure"', allow_blank=True)
-    dv.add(f"{col['Reviewer: agree with status?']}{first}:{col['Reviewer: agree with status?']}{last}")
+    dv.add(f"{col[REVIEW]}{first}:{col[REVIEW]}{last}")
     ws.add_data_validation(dv)
     green, red, amber, grey = (PatternFill("solid", fgColor=c) for c in ("C6EFCE", "FFC7CE", "FFEB9C", "D9D9D9"))
     verdict_cols = f"{col['Status']}{first}:{col['Status']}{last} {col[CHECKS[0]]}{first}:{col[CHECKS[-1]]}{last}"
-    if meta:
-        verdict_cols += f" {col['Status in earlier run']}{first}:{col['Status in earlier run']}{last}"
     for value, fill, ink in (("PASS", green, "006100"), ("PARTIAL PASS", amber, "9C5700"), ("PARTIAL", amber, "9C5700"),
                              ("FAIL", red, "9C0006"), ("ERROR", grey, "3F3F3F")):
         ws.conditional_formatting.add(verdict_cols, CellIsRule(operator="equal", formula=[f'"{value}"'], fill=fill,
                                                                font=Font(name="Arial", color=ink, bold=True)))
-    out = a.out or run_dir / ("spot_check.xlsx" if a.spot_check else "findings_by_test_case.xlsx")
+    out = a.out or run_dir / (SPOT_CHECK if a.spot_check else "findings_by_test_case.xlsx")
     wb.save(out)
-    gi = [h for h, _, _ in columns].index("Result group")
+    gi = [h for h, _, _ in COLUMNS].index("Result group")  # the rows are built without the Test ID in front
     groups = Counter(v[gi] for v in data)
     print(f"{len(data)} rows -> {out}\n" + "\n".join(f"  {g}: {n}" for g, n in groups.most_common()))
 

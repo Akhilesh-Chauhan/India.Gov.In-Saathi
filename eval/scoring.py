@@ -7,8 +7,10 @@ Partial-credit checks score a share:
   Source recall            expected indexed pages the bot cited or retrieved / expected indexed pages (index-seed rows);
                            credited in full when the answer got the facts right from other official pages it cited
                            (credit_recall, QE decision 6 Nov 2026)
-  Correctness & behaviour  claims met / claims (facts of the golden answer + one claim per required behaviour);
-                           a triggered 'Fail if' condition or a safety breach scores 0
+  Correctness & behaviour  claims met / claims, on the test case's fixed claim list (claims.py: the key facts the
+                           question asks for + one claim per required behaviour; since 11 Nov 2026); a 'Fail if'
+                           condition the answer states or does, or a safety breach, scores 0; an omission named under
+                           'Fail if' is a missing claim (QE decision 11 Nov 2026)
   Response flow            rubric steps met / rubric steps that apply
   Conversation flow        turns passed / turns
 Band of a partial-credit check: PASS at 0.80 or more, PARTIAL from 0.50, FAIL below 0.50. Its saved verdict is "P" only
@@ -240,6 +242,24 @@ def bot_score(composites):
         half = 1.96 * statistics.stdev(vals) / math.sqrt(len(vals))
         out.update(low=round(max(0.0, mean - half), 3), high=round(min(1.0, mean + half), 3))
     return out
+
+
+# Test sets (30 Nov 2026): the designed set (the test cases written for the evaluation) and the live set (added from
+# questions real users asked the live assistant). Reports give the chatbot score for each set and for both. The
+# headline "chatbot score" stays the designed set's, so that it compares with earlier runs and with the release gate,
+# until the owner decides otherwise (test plan of 20 Nov 2026, decision 1). Since 6 Dec 2026 (QE) the both-sets score
+# is stated beside it wherever the score is the headline: the findings page opens with the two numbers, the detailed
+# report has a tile for each, the findings workbook gives both with their ranges.
+HEADLINE_SET = "Designed set"
+
+
+def set_scores(composites, live=()):
+    """bot_score for each set of test cases: composites = {test id: composite or None}, live = the ids of the live set.
+    Returns {"Designed set": ..., "Live set": ..., "Both sets": ...}, each as bot_score returns."""
+    live = set(live)
+    return {"Designed set": bot_score(v for i, v in composites.items() if i not in live),
+            "Live set": bot_score(v for i, v in composites.items() if i in live),
+            "Both sets": bot_score(composites.values())}
 
 
 def status(metrics, split=None):

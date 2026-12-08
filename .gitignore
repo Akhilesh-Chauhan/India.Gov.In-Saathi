@@ -6,30 +6,20 @@ eval/bot_curl.txt
 .venv/
 .deepeval/
 __pycache__/
-eval/page_cache/
+data/page_cache/
 *.~lock*
 .~lock*
 
-# Run outputs: only the evidence for the checked expected answers is shared.
-# Its page copies (snapshots/, about 730 MB) are too large for git and are kept separately.
-eval/runs/*
-!eval/runs/golden-20261027/
-eval/runs/golden-20261027/snapshots/
+# Results stay on the machine that made them: runs/<run>/ holds the bot's answers, the grades and the reports.
+# Only runs/README.md is shared.
+runs/*
+!runs/README.md
 
-# Older working copies of the golden workbook
-golden_test_cases.xlsx
-golden_test_cases_tier1_vysakhm.xlsx
+# The bot's index export from the developers, in a folder that keeps its date (the one of 4 Dec 2026: about 69,000
+# files, 1.1 GB). The evaluation reads it (content checks, source recall, "available to the bot") and refuses to grade
+# without it: get it from the developers and place it here, or set INDEX_EXPORT_DIR.
+data/citizen-guide-indexed-data*/
 
-# Kept on this machine, not committed (QE, 10 Nov 2026).
-# The bot's index export from the developers: about 32,000 files, 576 MB. The evaluation reads it (content checks,
-# source recall, "available to the bot"), so get it from the developers and place it here, or set INDEX_EXPORT_DIR.
-citizen-guide-indexed-data/
-# Working material from building the v2 test set (rewrite batches and briefs, grounding tables, their scripts), the
-# superseded API snapshot and copies of run reports: not needed to run an evaluation. The evaluation reads only the
-# latest API snapshot (artifacts/data/api_snapshots/), and fetch_api_snapshots.py refreshes it before a run.
-artifacts/data/*
-!artifacts/data/api_snapshots/
-artifacts/data/api_snapshots/20261104/
-artifacts/scripts/*
-!artifacts/scripts/fetch_api_snapshots.py
-artifacts/*.html
+# Kept on the QE's machine, not needed to run an evaluation: restore points of the golden workbook, the material the
+# live set was built from (it holds real users' questions), and the check of the index export against the live websites.
+archive/

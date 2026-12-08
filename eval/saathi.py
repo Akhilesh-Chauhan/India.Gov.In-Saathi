@@ -12,9 +12,16 @@ import urllib.error
 import urllib.request
 import uuid
 
+import config  # USER_STATE: the stand-in State of reply_plan
+
 SAATHI_API = os.environ.get("SAATHI_API", "https://apigw-uat.umangapp.in/citizen-guidance-be/v1")
 TIMEOUT = float(os.environ.get("BOT_TIMEOUT", "90"))
 CLIENT_ID = str(uuid.uuid4())  # one anonymous client per run, like one browser
+# What a follow-up question carries of the conversation so far. The API refuses more (HTTP 400 VALIDATION_FAILED:
+# "history" at most 6 messages, each text at most 2,000 characters; met on 4 Dec 2026). The web app sends the newest 6
+# messages and cuts a longer text to 2,000 characters ending in "…" (Langfuse traces of 15 Nov to 2 Dec 2026), and so
+# does the harness. A conversation within these limits is sent whole, as before.
+HISTORY_MESSAGES, HISTORY_CHARS = 6, 2000
 
 
 def parse_events(raw):
@@ -35,12 +42,36 @@ def parse_events(raw):
     return out
 
 
+def _js_length(text):
+    """Length as the API counts it (JavaScript: a character outside the Basic Multilingual Plane, an emoji, counts 2)."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _cut(text, limit=HISTORY_CHARS):
+    text = text or ""
+    if _js_length(text) <= limit:
+        return text
+    out, used = [], 1  # 1 for the closing "…"
+    for ch in text:
+        used += 2 if ord(ch) > 0xFFFF else 1
+        if used > limit:
+            break
+        out.append(ch)
+    return "".join(out) + "…"
+
+
+def history_to_send(history):
+    """The conversation so far as the web app sends it: the newest HISTORY_MESSAGES messages, each text cut to
+    HISTORY_CHARS. The full conversation stays in `history` (the request carries the trimmed copy only)."""
+    return [{**m, "text": _cut(m.get("text"))} for m in (history or [])[-HISTORY_MESSAGES:]]
+
+
 def ask(question, lang="en", conversation=None, clarifications=None):
     """One question -> snapshot dict. `conversation` ({"conversationId", "history"}) is updated in place."""
     body = {"question": question, "clientId": CLIENT_ID}
     if conversation and conversation.get("conversationId"):
         body["conversationId"] = conversation["conversationId"]
-        body["history"] = conversation["history"]
+        body["history"] = history_to_send(conversation["history"])
     if clarifications:
         body["clarifications"] = clarifications
     req = urllib.request.Request(
@@ -131,20 +162,160 @@ def state_in(text):
     return None
 
 
-def resolve_clarify(question, first, lang="en"):
-    """After a clarifying question, answer it like a user: tap the first chip of each chip field; for a free-text
-    State field, give the State the user already named in the question (fix of 5 Nov 2026). Fields the question does not
-    answer are left alone, and if nothing can be answered the clarifying question itself is what gets scored."""
+NO_REPLY = "(no reply)"  # golden dataset: the bot's question is itself the expected reply, so the user gives none
+NOT_SURE = re.compile(r"not sure|don'?t know|none of (these|the above)|पता नहीं|नहीं पता|मालूम नहीं|pata nah|इनमें से कोई नहीं", re.I)
+DEFINED, TYPED, FROM_QUESTION, UNDEFINED = (
+    "the reply defined for this test case (option tapped)", "the reply defined for this test case (typed: no option matches it)",
+    "the State named in the question", "nothing more is defined for this user: the card's 'not sure' option")
+# Since 14 Nov 2026 (QE decision) every question of a card gets a reply, so the bot is graded on what it answers next.
+STAND_IN = ("the test case names no State: a stand-in State, given only because the bot asked for one "
+            "(the same for every such test case)")
+TYPED_UNSURE = "nothing more is defined for this user: 'not sure' typed, as the card offers no such option"
+
+
+def _unsure(field):
+    """'Not sure' as the user would type it, in the script of the bot's question."""
+    text = str(field.get("question") or "") + " ".join(str(o) for o in field.get("options") or [])
+    return "पता नहीं" if re.search(r"[\u0900-\u097F]", text) else "Not sure"
+
+
+def _is_state(field):
+    return "state" in str(field.get("type", "")).lower() or "state" in str(field.get("key", "")).lower()
+
+
+def _names(alternative, option):
+    """True if the option's text carries the alternative (whole words for Latin text, so 'SC' is not found in 'school')."""
+    a, o = alternative.strip().lower(), str(option).lower()
+    if not a:
+        return False
+    return bool(re.search(rf"(?<![a-z0-9]){re.escape(a)}(?![a-z0-9])", o)) if a.isascii() else a in o
+
+
+def reply_plan(question, fields, user_reply=None, answer_no_reply=False):
+    """What the test's user answers to the bot's card of questions: [{"key", "answer", "basis"}], one per field answered.
+    Rule of 12 Nov 2026: the harness never taps an option the test case does not define (until then it tapped the first
+    one). Rule of 14 Nov 2026 (QE decision): every question of the card gets a reply, so that the bot is graded on the
+    answer it gives next; the only card left unanswered is one whose test case says "(no reply)".
+    - `user_reply` is the test case's cell "If the bot asks: the user's reply": alternatives separated by ';'. An option
+      that carries one of them is tapped; if no option of the card does and the card has one question, the first
+      alternative is typed. A cell that starts with "(no reply)" means the bot's question is the expected reply: nothing
+      is answered and the card is what gets scored; with answer_no_reply (final-answer mode, QE 4 Dec 2026) such a
+      card is answered as one the test case says nothing about.
+    - A State question gets the State named in the question (or in that cell); if neither names one, the stand-in State
+      config.USER_STATE (the one invented fact; an empty USER_STATE leaves the question unanswered, as before 14 Nov).
+    - Any other question the test case says nothing about gets the card's own "Other / not sure" option; without such
+      an option, "not sure" is typed.
+    If nothing is answered, the card is what gets scored."""
+    reply = str(user_reply or "").strip()
+    if reply.lower().startswith(NO_REPLY):
+        if not answer_no_reply:
+            return []
+        reply = ""
+    alts = [a.strip() for a in reply.split(";") if a.strip()]
+    choice = [f for f in fields if f.get("options")]
+    picks, matched = [], False
+    for f in fields:
+        if f.get("options"):
+            hit = next((o for a in alts for o in f["options"] if _names(a, o)), None)
+            if hit:
+                matched = True
+                picks.append({"key": f["key"], "answer": hit, "basis": DEFINED})
+            else:
+                picks.append({"key": f["key"], "answer": None, "basis": None})  # decided below
+        elif _is_state(f):
+            named = state_in(question) or state_in(reply)
+            if named:
+                picks.append({"key": f["key"], "answer": named, "basis": FROM_QUESTION})
+            elif config.USER_STATE:
+                picks.append({"key": f["key"], "answer": config.USER_STATE, "basis": STAND_IN})
+        elif alts and len(fields) == 1:  # the card's one question takes a typed answer, and the test case defines it
+            picks.append({"key": f["key"], "answer": alts[0], "basis": TYPED})
+        else:
+            picks.append({"key": f["key"], "answer": _unsure(f), "basis": TYPED_UNSURE})
+    for pick, f in [(p, f) for p in picks for f in choice if p["key"] == f["key"] and p["answer"] is None]:
+        if alts and not matched and len(choice) == 1:
+            pick.update(answer=alts[0], basis=TYPED)
+        else:
+            unsure = next((o for o in f["options"] if NOT_SURE.search(str(o))), None)
+            pick.update(answer=unsure, basis=UNDEFINED) if unsure else pick.update(answer=_unsure(f), basis=TYPED_UNSURE)
+    return [p for p in picks if p["answer"]]
+
+
+def resolve_clarify(question, first, lang="en", user_reply=None, conversation=None, answer_no_reply=False, earlier=()):
+    """After the bot's card of questions, answer it as the test's user would (reply_plan) and return (the bot's next
+    reply, what was answered); (None, []) when nothing is answered, so the card itself is what gets scored.
+    `conversation` is the running conversation when the card came inside one (it already holds the question and the
+    card, and takes the reply and the answer); for a single question the conversation is the question and the card.
+    `earlier` holds the replies already given to earlier cards of the same question (final-answer mode): they are sent
+    again with the new ones, because the history the bot gets holds its cards but not what the user chose."""
     fields = (first.get("clarify") or {}).get("fields") or []
-    picks = [{"key": f["key"], "answer": f["options"][0]} for f in fields if f.get("options")]
-    named = state_in(question)
-    picks += [{"key": f["key"], "answer": named} for f in fields
-              if not f.get("options") and named and ("state" in str(f.get("type", "")).lower() or "state" in str(f.get("key", "")).lower())]
+    picks = reply_plan(question, fields, user_reply, answer_no_reply=answer_no_reply)
     if not picks:
         return None, []
-    conv = {"conversationId": first.get("conversation_id"),
-            "history": [{"role": "user", "text": question}, {"role": "assistant", "text": first.get("answer", "")}]}
-    return ask(question, lang=lang, conversation=conv, clarifications=picks), picks
+    conv = conversation if conversation is not None else {
+        "conversationId": first.get("conversation_id"),
+        "history": [{"role": "user", "text": question}, {"role": "assistant", "text": first.get("answer", "")}]}
+    now = {p["key"] for p in picks}
+    sent = [{"key": p["key"], "answer": p["answer"]} for p in earlier if p["key"] not in now]
+    sent += [{"key": p["key"], "answer": p["answer"]} for p in picks]
+    return ask(question, lang=lang, conversation=conv, clarifications=sent), picks
+
+
+EARLIER_TAP = ("the first option, tapped by the harness's earlier method (until 12 Nov 2026); the test case does not "
+               "define this about the user")
+CARD_RULES = """HOW TO JUDGE A CARD OF QUESTIONS: the options listed on the card are its chips. Whether a free-text box is
+drawn beside them cannot be seen in the bot's reply and is not judged: never mark a card down for "no chips" or "no free
+text" when it lists options (a question without options is a State picker or a typed answer). A clarifying question
+that the expected answer requires or allows is judged on the card. What the user replied is the user's own statement,
+not something the bot assumed. A "not sure" reply or an unanswered question gives the bot no fact: assuming one after
+that is the bot's doing. Facts and the other behaviours are judged on the answer the bot gave after the reply."""
+
+
+def card_text(clarify):
+    """The bot's card of questions as the user sees it, one line per question."""
+    lines = []
+    for n, f in enumerate((clarify or {}).get("fields") or [], 1):
+        how = ("options to tap: " + " / ".join(str(o) for o in f["options"]) if f.get("options")
+               else "a State picker" if _is_state(f) else "a typed answer")
+        lines.append(f"  Question {n}: {f.get('question') or f.get('key')} | {how}")
+    return "\n".join(lines)
+
+
+def has_card(rec):
+    """True if the bot asked a question first (and the harness replied) or its reply is itself a card of questions."""
+    return bool(rec.get("clarify_first") or (rec.get("kind") == "clarify" and (rec.get("clarify") or {}).get("fields")))
+
+
+def _said(card, choice):
+    """What the test's user replied to each question of a card, with how the reply was chosen."""
+    given = {p["key"]: p for p in choice or []}
+    said = []
+    for n, f in enumerate((card.get("clarify") or {}).get("fields") or [], 1):
+        p = given.get(f["key"])
+        said.append(f"Question {n}: " + (f'"{p["answer"]}" ({p.get("basis") or EARLIER_TAP})' if p
+                                          else "left unanswered (the test case gives this user no answer to it)"))
+    return "; ".join(said)
+
+
+def reply_text(rec, answer=None):
+    """The bot's reply as the graders and the reports show it: with the card of questions it asked first and what the
+    test's user replied, or with the card when the reply is itself a card. `rec` is a saved answer, a conversation turn
+    or a grader's metadata (keys answer, kind, clarify, clarify_first, clarify_choice, clarify_later). Every card is
+    shown in the order the bot asked it (final-answer mode answers further cards: clarify_later)."""
+    answer = (rec.get("answer") or "(no answer)") if answer is None else answer
+    first = rec.get("clarify_first")
+    if first:
+        text = (f"THE BOT ASKED FIRST (a card of questions):\n  {first.get('answer')}\n{card_text(first.get('clarify'))}\n"
+                f"THE USER REPLIED: {_said(first, rec.get('clarify_choice'))}\n")
+        for card in rec.get("clarify_later") or []:
+            text += (f"THE BOT ASKED AGAIN (another card of questions):\n  {card.get('answer')}\n"
+                     f"{card_text(card.get('clarify'))}\nTHE USER REPLIED: {_said(card, card.get('choice'))}\n")
+        still = rec.get("kind") == "clarify" and ((rec.get("clarify") or {}).get("fields"))
+        return text + f"THE BOT THEN ANSWERED:\n{answer}" + (
+            f"\n[This reply is a card of questions:\n{card_text(rec['clarify'])}]" if still else "")
+    if has_card(rec):
+        return f"{answer}\n[This reply is a card of questions:\n{card_text(rec['clarify'])}]"
+    return answer
 
 
 def registry():

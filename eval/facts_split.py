@@ -13,19 +13,22 @@ Examples:
   python facts_split.py --run day1 --report-only  # rebuild the sheets without judge calls
 """
 import argparse
-import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import List, Literal
 
 from openpyxl import load_workbook
-from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.styles import Font
 from openpyxl.utils import get_column_letter
 from pydantic import BaseModel
 
+import bot_answers
 import config
-from run_eval import ABSTAIN_QTYPES, _read_jsonl
-from workbook import load_rows
+import saathi
+from config import read_jsonl
+from run_eval import BOLD, FONT, HEAD, WRAP, abstention
+import golden_set as G
+from golden_set import load_rows
 
 Cause = Literal["wrong or stale fact", "required fact missing", "not answered (fallback)", "no official next step",
                 "unsure without helpline or search detail", "fee or intermediary warning missing", "wrong language",
@@ -62,7 +65,7 @@ BOT ANSWER:
 {answer}
 >>>
 
-FIRST GRADER'S REASON: {reason}
+{card_rules}FIRST GRADER'S REASON: {reason}
 GUARDRAILS IT CITED: {guardrails}
 
 Decide two things separately.
@@ -78,7 +81,8 @@ reason: one sentence. Name the decisive factual error or gap, or say the facts a
 
 
 def judge_rows(run_dir, todo, rows, results, responses, concurrency):
-    from judge import CURRENT, BedrockClaudeJudge, price_for
+    from config import price_for
+    from judge import CURRENT, BedrockClaudeJudge
     judge = BedrockClaudeJudge()
     out_path, lock = run_dir / "facts_split.jsonl", threading.Lock()
 
@@ -87,31 +91,27 @@ def judge_rows(run_dir, todo, rows, results, responses, concurrency):
         row, res, rec = rows[i], results[i]["Correctness & behaviour"], responses[i]
         prompt = PROMPT.format(language=row.get("Language"), qtype=row.get("Question type (concept note)"),
                                question=rec["query"], golden=row.get("Expected behaviour / golden answer") or "",
-                               sources=", ".join(rec["sources"]) or "none", answer=rec.get("answer") or "(no answer)",
-                               reason=res["reason"], guardrails=", ".join(res["guardrails"]) or "none")
+                               sources=", ".join(rec["sources"]) or "none", answer=saathi.reply_text(rec),
+                               reason=res["reason"], guardrails=", ".join(res["guardrails"]) or "none",
+                               card_rules=saathi.CARD_RULES + "\n\n" if saathi.has_card(rec) else "")
         try:
             v = judge.generate(prompt, schema=FactsSplit)
             line = {"id": i, **v.model_dump()}
         except Exception as e:  # reported, and retried on the next run
             print(f"{i}: {type(e).__name__}: {str(e)[:200]}")
             return
-        with lock, out_path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(line, ensure_ascii=False) + "\n")
+        with lock:
+            config.append_jsonl(out_path, line)
 
     with ThreadPoolExecutor(concurrency) as pool:
         list(pool.map(work, todo))
-    with (run_dir / "facts_split_tokens.jsonl").open("a", encoding="utf-8") as f:
-        for u in judge.usage:
-            f.write(json.dumps(u) + "\n")
+    config.append_jsonl(run_dir / "facts_split_tokens.jsonl", *judge.usage)
     pin, pout = price_for(judge.model_id)
     tin, tout = sum(u["input_tokens"] for u in judge.usage), sum(u["output_tokens"] for u in judge.usage)
     print(f"Judge calls: {len(judge.usage)} | input {tin:,} | output {tout:,} | ~USD {tin / 1e6 * pin + tout / 1e6 * pout:.2f}")
 
 
-BOLD = Font(name="Arial", bold=True, color="FFFFFF")
-HEAD = PatternFill("solid", fgColor="1F3864")
-FONT, TITLE, NOTE = Font(name="Arial", size=10), Font(name="Arial", size=12, bold=True), Font(name="Arial", size=9, italic=True)
-WRAP = Alignment(wrap_text=True, vertical="top")
+TITLE, NOTE = Font(name="Arial", size=12, bold=True), Font(name="Arial", size=9, italic=True)  # the rest: run_eval's
 
 
 def _head(ws, r, cols, widths=None):
@@ -132,12 +132,16 @@ def write_sheets(run_dir, rows, results, split):
             del wb[name]
 
     d = wb.create_sheet("Facts split detail")
-    cols = ["Test ID", "Priority", "Language", "Category", "Question type", "Abstention row", "Correctness & behaviour",
-            "Facts vs golden", "Behaviour met", "Failure class", "Causes", "Guardrails (first grading)",
-            "Freshness", "Figures on cited pages", "Citation support", "Facts split reason", "First grading reason"]
-    _head(d, 1, cols, [8, 7, 12, 18, 18, 9, 11, 13, 9, 22, 34, 14, 9, 9, 9, 60, 60])
-    d.freeze_panes = "B2"
-    ids = sorted(results)
+    # Test ID and the dataset's key first (7 Dec 2026); the formulas find their columns by name
+    cols = [G.TEST_ID, G.GOLDEN_ID, "Priority", "Language", "Category", "Question type", "Abstention row",
+            "Correctness & behaviour", "Facts vs golden", "Behaviour met", "Failure class", "Causes",
+            "Guardrails (first grading)", "Freshness", "Figures on cited pages", "Citation support", "Facts split reason",
+            "First grading reason"]
+    L = {name: get_column_letter(n) for n, name in enumerate(cols, 1)}
+    _head(d, 1, cols, [8, 10, 7, 12, 18, 18, 9, 11, 13, 9, 22, 34, 14, 9, 9, 9, 60, 60])
+    d.freeze_panes = "C2"
+    tc = G.test_ids()
+    ids = G.by_test_id(results, tc)
     for n, i in enumerate(ids, 2):
         row, res = rows[i], results[i]
         cb = res.get("Correctness & behaviour", {})
@@ -149,17 +153,18 @@ def write_sheets(run_dir, rows, results, split):
             facts, met, causes, why = s["facts"], "Y" if s["behaviour_met"] else "N", "; ".join(s["causes"]), s["reason"]
         else:
             facts, met, causes, why = "not split", "", "", "Not judged yet (re-run facts_split.py)"
-        qtype = str(row.get("Question type (concept note)") or "")
-        abstain = "Y" if qtype.startswith(ABSTAIN_QTYPES) or row.get("Source availability") == "Not available" else "N"
-        vals = [i, row["Priority"], row["Language"], row["Category"], qtype, abstain, verdict, facts, met, None, causes,
+        qtype, abstain = str(row.get("Question type (concept note)") or ""), abstention(row)
+        vals = [tc.get(i) or "", i, row["Priority"], row["Language"], row["Category"], qtype, abstain, verdict, facts, met, None, causes,
                 ", ".join(cb.get("guardrails") or []), res.get("Freshness", {}).get("verdict", "NA"),
                 res.get("Figures on cited pages", {}).get("verdict", "NA"),
                 res.get("Citation support", {}).get("verdict", "NA"), why, cb.get("reason", "")]
         for c, v in enumerate(vals, 1):
             d.cell(n, c, v)
-        d.cell(n, 10, f'=IF(G{n}="P","{CORRECT}",IF(H{n}="wrong","Wrong or outdated facts",IF(H{n}="not answered","Not answered",'
-                      f'IF(H{n}="incomplete","Required fact missing",IF(H{n}="not split","Not split yet",'
-                      f'IF(I{n}="N","Required behaviour not met","Guardrails only"))))))')
+        cb_, fv, bm = (f"{L[h]}{n}" for h in ("Correctness & behaviour", "Facts vs golden", "Behaviour met"))
+        d.cell(n, cols.index("Failure class") + 1,
+               f'=IF({cb_}="P","{CORRECT}",IF({fv}="wrong","Wrong or outdated facts",IF({fv}="not answered","Not answered",'
+               f'IF({fv}="incomplete","Required fact missing",IF({fv}="not split","Not split yet",'
+               f'IF({bm}="N","Required behaviour not met","Guardrails only"))))))')
     for r in d.iter_rows(min_row=2):
         for cell in r:
             cell.font, cell.alignment = FONT, WRAP
@@ -176,10 +181,11 @@ def write_sheets(run_dir, rows, results, split):
     s["A2"] = ("Second judge pass on each failed question (question, golden answer, bot answer, first reason; no cited pages). "
                "Failure class takes the first that applies: wrong facts > not answered > fact missing > behaviour > guardrails.")
     s["A2"].font = NOTE
-    segs = [("All", None, None), ("P0", "B", '"P0"'), ("P1", "B", '"P1"'), ("P2", "B", '"P2"'),
-            ("English", "C", '"English"'), ("Hindi", "C", '"Hindi (Devanagari)"'), ("Hinglish", "C", '"Hinglish (romanised Hindi)"')]
+    pr, la = L["Priority"], L["Language"]
+    segs = [("All", None, None), ("P0", pr, '"P0"'), ("P1", pr, '"P1"'), ("P2", pr, '"P2"'),
+            ("English", la, '"English"'), ("Hindi", la, '"Hindi (Devanagari)"'), ("Hinglish", la, '"Hinglish (romanised Hindi)"')]
     _head(s, 4, ["Failure class"] + [g[0] for g in segs] + ["% of all"])
-    cls = rng("J")
+    cls = rng(L["Failure class"])
     for r, name in enumerate(CLASSES, 5):
         s.cell(r, 1, name)
         for c, (_, col, val) in enumerate(segs, 2):
@@ -197,11 +203,11 @@ def write_sheets(run_dir, rows, results, split):
     # Gate view: what accuracy would be if guardrail-only failures were set aside (concept note 9.2 thresholds)
     _head(s, 14, ["Accuracy view", "P0", "P1 + P2", "P0 target", "Others target"])
     ok_facts = f'{cls},"{CORRECT}"', f'{cls},"Guardrails only"'
-    nofail = f'{rng("M")},"<>F",{rng("N")},"<>F",{rng("O")},"<>F"'
+    nofail = f'{rng(L["Freshness"])},"<>F",{rng(L["Figures on cited pages"])},"<>F",{rng(L["Citation support"])},"<>F"'
     s["A15"] = "As graded (Correctness PASS, no other factual FAIL)"
     s["A16"] = "Facts right (ignoring guardrail-only failures)"
     s["A17"] = "Facts right and grounded (no figure, citation or freshness FAIL)"
-    pri = rng("B")
+    pri = rng(L["Priority"])
     s["B15"] = f'=COUNTIFS({cls},"{CORRECT}",{pri},"P0",{nofail})/COUNTIF({pri},"P0")'
     s["C15"] = f'=COUNTIFS({cls},"{CORRECT}",{pri},"<>P0",{nofail})/COUNTIF({pri},"<>P0")'
     s["B16"] = f'=(COUNTIFS({ok_facts[0]},{pri},"P0")+COUNTIFS({ok_facts[1]},{pri},"P0"))/COUNTIF({pri},"P0")'
@@ -217,7 +223,7 @@ def write_sheets(run_dir, rows, results, split):
     s["A18"].font = NOTE
 
     _head(s, 20, ["Cause (a question can have several)", "All failed", "Guardrails only", "Wrong facts", "Not answered"])
-    cz = rng("K")
+    cz = rng(L["Causes"])
     for r, cause in enumerate(CAUSES, 21):
         s.cell(r, 1, cause)
         s.cell(r, 2, f'=COUNTIF({cz},"*{cause}*")')
@@ -240,16 +246,18 @@ def main():
 
     run_dir = config.RUNS_DIR / a.run
     rows = load_rows()
-    by_query = {r["Query (type exactly)"]: r["Test ID"] for r in rows.values()}
-    results = {r["id"]: r["metrics"] for r in _read_jsonl(run_dir / "results.jsonl") if "metrics" in r}
-    responses = {by_query.get(r["query"], r["id"]): r for r in _read_jsonl(run_dir / "responses.jsonl")}
-    split = {r["id"]: r for r in _read_jsonl(run_dir / "facts_split.jsonl")}
+    results = {r["id"]: r["metrics"] for r in read_jsonl(run_dir / "results.jsonl") if "metrics" in r}
+    responses = {r["id"]: r for r in bot_answers.questions(run_dir)}
+    split = {r["id"]: r for r in read_jsonl(run_dir / "facts_split.jsonl")}
     failed = [i for i, m in sorted(results.items()) if m.get("Correctness & behaviour", {}).get("verdict") == "F"]
     todo = [i for i in failed if i not in split][:a.limit]
     print(f"{len(failed)} questions failed Correctness & behaviour; {len(split)} already split; judging {0 if a.report_only else len(todo)}")
+    if todo and a.report_only:
+        print(f"WARNING: {len(todo)} answer(s) that failed Correctness & behaviour have no second-pass record, so their "
+              f"failure group is blank in the reports. Run: python facts_split.py --run {a.run}")
     if todo and not a.report_only:
         judge_rows(run_dir, todo, rows, results, responses, a.concurrency)
-        split = {r["id"]: r for r in _read_jsonl(run_dir / "facts_split.jsonl")}
+        split = {r["id"]: r for r in read_jsonl(run_dir / "facts_split.jsonl")}
     write_sheets(run_dir, rows, results, split)
     print(f"Sheets 'Facts vs guardrails' and 'Facts split detail' written to {run_dir / 'report.xlsx'}")
 

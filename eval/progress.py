@@ -10,7 +10,7 @@ import time
 from collections import Counter, defaultdict
 
 import config
-from judge import price_for
+from config import price_for
 
 JUDGED = ("Citation support", "Correctness & behaviour", "Response flow", "Freshness", "Conversation flow")
 CORE = ("Citation support", "Correctness & behaviour")  # always call the judge, so they pace the cost projection
@@ -70,7 +70,8 @@ def snapshot(run):
             lines.append(f"Projected total ~USD {spent / core:.0f} (from the share of citation and correctness checks done)")
     errors = sum(v["ERROR"] for v in verdicts.values())
     if errors:
-        lines.append(f"Errors so far: {errors} (reasons go into the report; re-run those IDs with --ids)")
+        lines.append(f"Errors so far: {errors} (judge calls that failed; run_all.sh judges only those again, "
+                     "or run_eval.py --retry-errors)")
     if finished:
         lines.append(f"Finished. Report: {run_dir / 'report.xlsx'}")
     elif started and 0.02 < frac < 1:

@@ -1,0 +1,10 @@
+{
+ "fetched_at": "2026-12-05T05:10:59+00:00",
+ "myscheme_url": "https://myscheme-prod-api.umangapp.in/search/v7/schemes?size=100&lang=en&from=N&q=&sort=multiple_sort",
+ "myscheme_records": 5251,
+ "myscheme_total_reported": 5251,
+ "umang_url": "https://cache.umang.gov.in/core-dept/1.0/allservices?lang=en&os=web&mod=app&ldate=&depttype=all&st=",
+ "umang_services": 284,
+ "umang_rc": "API0052",
+ "umang_rd": "Successfully fetched "
+}

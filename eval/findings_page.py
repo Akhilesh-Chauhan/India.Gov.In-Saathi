@@ -1,11 +1,11 @@
 """Short findings page for stakeholders (one self-contained HTML file) from a run's result files.
 
 Reads results.jsonl, facts_split.jsonl, unanswered_split.jsonl and report.xlsx (recalculated) of the run, plus
-regrade.json / run_notes.json when present. Writes runs/<run>/saathi-findings.html.
+run_notes.json when present. Writes runs/<run>/saathi-findings.html.
 
 Examples:
   python findings_page.py --run day1
-  python findings_page.py --run day1 --single-run --no-cost   # re-checked run shown as one run, no cost line
+  python findings_page.py --run day1 --no-cost                # no cost line
   python findings_page.py --run day1 --artifact-out page.html  # also write the page body for a claude.ai artifact
 The worked examples are the ones run_notes.json names for the run, else one real test case of the run per failure
 group; the script warns if a named example no longer fits its group.
@@ -20,38 +20,30 @@ from pathlib import Path
 
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 ap.add_argument("--run", required=True)
-ap.add_argument("--single-run", action="store_true", help="present a re-checked run as one run (no re-check section)")
-ap.add_argument("--no-cost", action="store_true", help="leave grading cost off the page (see split_cost.py)")
+ap.add_argument("--no-cost", action="store_true", help="leave grading cost off the page")
 ap.add_argument("--artifact-out", help="also write the page body (no html/head/body tags) to this path")
 ARGS = ap.parse_args()
 
 EVAL = Path(__file__).resolve().parent
 sys.path.insert(0, str(EVAL))
+import bot_answers  # noqa: E402
 import config  # noqa: E402
 from openpyxl import load_workbook  # noqa: E402
 
 RUN = config.RUNS_DIR / ARGS.run
 
 from facts_split import CORRECT  # noqa: E402
-from run_eval import ABSTAIN_QTYPES  # noqa: E402
-from workbook import load_rows  # noqa: E402
-
-
-def jl(p):
-    return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip()]
+from golden_set import load_rows  # noqa: E402
 
 
 rows = load_rows()
-res = {r["id"]: r["metrics"] for r in jl(RUN / "results.jsonl") if "metrics" in r}
-convs = [r for r in jl(RUN / "results.jsonl") if "conversation" in r]
-split = {r["id"]: r for r in jl(RUN / "facts_split.jsonl")}
-unans = jl(RUN / "unanswered_split.jsonl")
-META = json.loads((RUN / "regrade.json").read_text(encoding="utf-8")) if (RUN / "regrade.json").exists() else {}
-SINGLE_RUN = ARGS.single_run  # present a re-checked run as one run (no re-check section or notes)
-NO_COST = ARGS.no_cost  # grading cost is kept in grading_cost.xlsx, not on this page
+res = {r["id"]: r["metrics"] for r in config.read_jsonl(RUN / "results.jsonl") if "metrics" in r}
+convs = [r for r in config.read_jsonl(RUN / "results.jsonl") if "conversation" in r]
+split = {r["id"]: r for r in config.read_jsonl(RUN / "facts_split.jsonl")}
+unans = config.read_jsonl(RUN / "unanswered_split.jsonl")
+NO_COST = ARGS.no_cost
 NOTES = json.loads((RUN / "run_notes.json").read_text(encoding="utf-8")) if (RUN / "run_notes.json").exists() else {}
-PILOT = RUN.parent / f"{META.get('baseline_run', RUN.name)}-pilot" / "tokens.jsonl"
-tokens = jl(RUN / "tokens.jsonl") + jl(RUN / "facts_split_tokens.jsonl") + (jl(PILOT) if PILOT.exists() else [])
+tokens = config.read_jsonl(RUN / "tokens.jsonl") + config.read_jsonl(RUN / "facts_split_tokens.jsonl")
 gates = load_workbook(RUN / "report.xlsx", data_only=True)["Gates"]
 
 
@@ -105,6 +97,14 @@ all_pass = sum(s == "PASS" for s in STATUS.values())
 failed_n = sum(s == "FAIL" for s in STATUS.values())
 # Correctness graded with claim scores (6 Nov 2026 rule); False for a run graded pass/fail before that
 SCORED = any((res[i].get("Correctness & behaviour") or {}).get("score") is not None for i in res)
+# Correctness graded against each test case's fixed claim list (claims.py, 11 Nov 2026), or on claims the judge listed
+FIXED_CLAIMS = sum(((res[i].get("Correctness & behaviour") or {}).get("detail") or {}).get("claim_list") == "fixed" for i in res)
+CLAIMS_TEXT = ("Correctness marks a fixed list of claims for each test case: the key facts the question asks for and each "
+               "required behaviour. A wrong, outdated or invented statement that the expected answer rules out scores 0%, "
+               "and leaving out something it names counts as one missing claim."
+               + ("" if FIXED_CLAIMS == len(res) else f" {len(res) - FIXED_CLAIMS} answers had no fixed list and were marked on "
+                  "claims the grader listed itself.")
+               if FIXED_CLAIMS else "Correctness counts the expected answer's facts and each required behaviour as claims.")
 COMPOSITE = {i: composite(res[i], split.get(i)) for i in res}  # (score, note): the weighted score that sets the status
 HAS_COMPOSITE = any(c[0] is not None for c in COMPOSITE.values())
 N_PENDING = sum(c[1] == PENDING for c in COMPOSITE.values())
@@ -112,6 +112,26 @@ N_PENDING = sum(c[1] == PENDING for c in COMPOSITE.values())
 CONV_COMPOSITE = [composite({"Conversation flow": c["conversation"]})[0] for c in convs]
 BOT, BOT_Q, BOT_C = (bot_score([c[0] for c in COMPOSITE.values()] + CONV_COMPOSITE),
                      bot_score([c[0] for c in COMPOSITE.values()]), bot_score(CONV_COMPOSITE))
+# Test sets (30 Nov 2026): with live test cases in the run, the chatbot score is the designed set's (scoring.HEADLINE_SET)
+# and the live set's and both sets' scores are given beside it. Since 6 Dec 2026 (QE) the both-sets score is a headline
+# too: the page opens with the two numbers, designed set and both sets, each with its range
+from scoring import set_scores  # noqa: E402
+from golden_set import live_ids, test_ids  # noqa: E402
+TC_IDS = test_ids()
+
+
+def _shown_id(key):
+    """A test case named on this page: its Test ID with the dataset's key, 'TC-097, Q-114' (7 Dec 2026)."""
+    return f"{TC_IDS[key]}, {key}" if TC_IDS.get(key) else key
+
+
+LIVE_IDS = live_ids()
+SETS = set_scores({**{i: c[0] for i, c in COMPOSITE.items()}, **{c["id"]: s for c, s in zip(convs, CONV_COMPOSITE)}}, LIVE_IDS)
+TWO_SETS = bool(SETS["Live set"]["n"] and SETS["Designed set"]["n"])
+if TWO_SETS:
+    BOT = SETS["Designed set"]
+    BOT_Q = bot_score([c[0] for i, c in COMPOSITE.items() if i not in LIVE_IDS])
+    BOT_C = bot_score([s for c, s in zip(convs, CONV_COMPOSITE) if c["id"] not in LIVE_IDS])
 
 
 def _plain_type(t):
@@ -136,10 +156,26 @@ if BOT["mean"] is not None and BOT["low"] is not None:
     # Continues the page's big headline number, which is the chatbot score itself (QE, 9 Nov 2026)
     BOT_LEAD = (f"is Saathi's overall score: the average composite score of all {BOT['n']} test cases, each "
                 f"composite weighing every check on one answer or conversation ({_range}).{_spread}{_left_out}")
+    _sets = ""
+    if TWO_SETS:  # two headline numbers: the designed set (comparable with earlier runs) and both sets (QE, 6 Dec 2026)
+        _live, _both = SETS["Live set"], SETS["Both sets"]
+        _both_range = (f"95% confidence range {_both['low']:.0%} to {_both['high']:.0%}" if _both.get("low") is not None else "")
+        _sets = (f" On both sets together ({_both['n']} test cases) the score is {_both['mean']:.0%}"
+                 + (f" ({_both_range}, median {_both['median']:.0%})" if _both_range else "")
+                 + f", and on the {_live['n']} test cases added from questions real users asked the live assistant (the "
+                 f"live set) {_live['mean']:.0%}.")
+        BOT_LEAD = (f"Saathi's chatbot score is {BOT['mean']:.0%} on the designed set, the {BOT['n']} test cases written for "
+                    f"the evaluation and used in earlier runs ({_range}), and {_both['mean']:.0%} on both sets together, all "
+                    f"{_both['n']} test cases" + (f" ({_both_range})" if _both_range else "") +
+                    f". On the {_live['n']} test cases added from questions real users asked the live assistant (the live "
+                    f"set) it is {_live['mean']:.0%}. Each score is the average composite score of its test cases, a "
+                    f"composite weighing every check on one answer or conversation. The counts on this page cover both "
+                    f"sets.{_spread}{_left_out}")
     _parts = " and ".join(f"{b['n']} {name} averaging {b['mean']:.0%}" for b, name in ((BOT_Q, "questions"), (BOT_C, "conversations"))
                           if b["n"])
-    BOT_DD = (f"<dt>Chatbot score</dt><dd>{BOT['mean']:.0%}: the average composite score of all {BOT['n']} test "
-              f"cases ({_parts}), each counting once; {_range}, median {BOT['median']:.0%}.{escape(_left_out)} The range reflects which "
+    BOT_DD = (f"<dt>Chatbot score</dt><dd>{BOT['mean']:.0%}: the average composite score of "
+              + (f"the designed set's {BOT['n']} test " if TWO_SETS else f"all {BOT['n']} test ") +
+              f"cases ({_parts}), each counting once; {_range}, median {BOT['median']:.0%}.{escape(_left_out)}{escape(_sets)} The range reflects which "
               "test cases were chosen; it does not cover day-to-day changes in Saathi's answers, so a repeat run can "
               "differ. The score follows this test set's mix of questions: <code>report.xlsx</code> (Segments) breaks it "
               "down by language, priority, category and question type. It is preliminary until the grader's agreement "
@@ -147,8 +183,7 @@ if BOT["mean"] is not None and BOT["low"] is not None:
 if HAS_COMPOSITE:
     SCORING_DD = ("<dt>Scoring</dt><dd>Each check scores from 0% to 100%. Source links, source recall, correctness, response "
                   "flow and conversations give partial credit, for example 3 genuine links of 5 score 60%; figures, citations, "
-                  "freshness and personal data are pass or fail. Correctness counts the expected answer's facts and each "
-                  "required behaviour as claims. Each test case then gets a composite score, a weighted average of its "
+                  "freshness and personal data are pass or fail. " + CLAIMS_TEXT + " Each test case then gets a composite score, a weighted average of its "
                   f"check scores with these weights: {escape(weights_text(plain=True))}. Checks that do not apply are left out "
                   "and the rest re-weighted, and repeating the user's personal data sets the composite to 0%. It passes at "
                   f"{SCORE_PASS:.0%}, with a partial-pass band from {SCORE_PARTIAL:.0%}. The weights keep two promises: an answer "
@@ -160,33 +195,18 @@ if HAS_COMPOSITE:
 else:
     SCORING_DD = ("<dt>Scoring</dt><dd>Each check scores 0 to 1. Source links, source recall, correctness, response flow and "
                   "conversations give partial credit, for example 3 genuine links of 5 score 0.6, and pass at "
-                  f"{SCORE_PASS:.2f}, with a partial-pass band from {SCORE_PARTIAL:.2f}. Correctness counts the expected answer's facts "
-                  "and each required behaviour as claims. Figures, citations, freshness and personal data are pass or fail. "
+                  f"{SCORE_PASS:.2f}, with a partial-pass band from {SCORE_PARTIAL:.2f}. " + CLAIMS_TEXT + " Figures, citations, freshness and personal data are pass or fail. "
                   f"Correctness, source links, source recall, response flow and conversations below {SCORE_PARTIAL:.2f} fail the test "
                   "case; source recall, response flow and conversations became release gates on 6 Nov 2026. "
                   + ("" if SCORED else "In this run correctness and response flow were graded pass or fail before partial credit "
                      "was introduced, so they have no score yet: a correctness fail counts as a partial pass where a second grading "
                      "pass found the facts right, and a response-flow fail stops a pass but fails the test case only once it has a "
                      "score.") + "</dd>")
-CHECKLIST = {c["id"]: c for c in jl(RUN / "checklist.jsonl")} if (RUN / "checklist.jsonl").exists() else {}
-if CHECKLIST:  # statuses from the checklist rule (checklist.py score)
-    from checklist import PARTIAL_AT, PASS_AT
-    cl_status = Counter(CHECKLIST[i]["status"] for i in res if i in CHECKLIST)
-    STATUS_SENTENCE = (f"{cl_status['PASS']} answers met at least {PASS_AT:.0%} of their checklist with nothing wrong (pass), and "
-                       f"another {cl_status['PARTIAL PASS']} gave at least {PARTIAL_AT:.0%} of the key facts with nothing wrong "
-                       f"(partial pass).")
-    PASS_RULE_DD = (f"<dt>Pass rule</dt><dd>A further grading pass ({JUDGE_NAME}) built a checklist from each golden answer, "
-                    "with the key facts and the required behaviours (the golden's instructions, the user's language, an official "
-                    "link or next step), and marked each item met, missing or wrong. "
-                    f"Pass: at least {PASS_AT:.0%} of the checklist met. Partial pass: at least {PARTIAL_AT:.0%} of the key facts present "
-                    "and correct; declines and redirects count their required behaviours. Any wrong or outdated fact, "
-                    "non-official link, or repeated personal data makes the answer fail.</dd>")
-elif HAS_COMPOSITE:
+if HAS_COMPOSITE:
     STATUS_SENTENCE = (f"By composite score, {all_pass} answers passed ({SCORE_PASS:.0%} or more), {partial} were a partial "
                        f"pass ({SCORE_PARTIAL:.0%} to {SCORE_PASS - 0.01:.0%}) and {failed_n} failed. Correctness carries the most "
                        "weight, so an answer just short on correctness can still pass when everything else is right, and a "
                        "correct answer can still fall short on its sources, citations, freshness or answer flow.")
-    PASS_RULE_DD = ""
 else:
     STATUS_SENTENCE = (f"Just {all_pass} answers passed every check. Another {partial} were a partial pass: " +
                        ("nothing decisive failed (correctness, source links, source recall and response flow at least half "
@@ -194,7 +214,6 @@ else:
                         "not support or the official next step." if SCORED else
                         "the facts were correct and the source links genuine, but something else fell short, such as a claim the "
                         "cited page does not support or the official next step."))
-    PASS_RULE_DD = ""
 pri = {i: str(rows[i]["Priority"]) for i in res}
 lang = {i: str(rows[i]["Language"]) for i in res}
 segments = [("All questions", list(res)), ("P0 (priority)", [i for i in res if pri[i] == "P0"]),
@@ -362,8 +381,7 @@ extra_html = "".join(f"<tr><td>{escape(a)}</td><td>{escape(b)}</td></tr>" for a,
     ("Service questions following the expected response flow", f"{vc['Response flow']['P']} of {vc['Response flow']['P'] + vc['Response flow']['F']} answers"),
     (f"Multi-turn conversations passing (at least {SCORE_PASS:.0%} of turns right)", f"{conv_pass} of {len(convs)}")]))
 
-by_query_id = {r["Query (type exactly)"]: k for k, r in rows.items()}
-answers = {by_query_id.get(r["query"], r["id"]): r.get("answer") or "" for r in jl(RUN / "responses.jsonl")}
+answers = {r["id"]: r.get("answer") or "" for r in bot_answers.questions(RUN)}
 
 
 ABBREVIATIONS = ("Rs.", "No.", "e.g.", "i.e.", "Dr.", "Govt.", "Sr.", "St.", "vs.", "approx.", "etc.")
@@ -434,76 +452,9 @@ for i, cl, definition, said, want, why in EXAMPLES:
       </dl>
     </article>"""
 
-RECHECK_DD = (f"<dt>Re-check</dt><dd>Every question was asked again on {escape(META['rechecked'])}. "
-              f"{len(META['questions_regraded'])} answers and {len(META['conversations_regraded'])} conversations had changed in substance "
-              f"and were re-graded by {escape(META['grader'])} with the same rubric. The other answers were unchanged, mostly the same "
-              f"\"could not find\" reply on both days, and keep their earlier answer and grades. Response times are from the re-check, when the bot was also returning temporary \"upstream unavailable\" errors and was slower than on 16 Oct even for questions asked one at a time; most questions were asked in four parallel streams, which may add some delay.</dd>") if META else ""
-RECHECK_COST = " This includes the 19 Oct re-grade of the changed answers." if META else ""
-if META.get("spend"):  # every Bedrock run so far, including grades the re-check replaced
-    cost = sum(x[2] for x in META["spend"])
-RECHECK_SECTION = ""
-if META:
-    base = RUN.parent / META["baseline_run"]
-    base_date = META.get("baseline_collected", "the earlier run")
-    old_res = {r["id"]: r["metrics"] for r in jl(base / "results.jsonl") if "metrics" in r}
-    old_split = {r["id"]: r for r in jl(base / "facts_split.jsonl")}
-
-    def status_of(m, s):  # same rule as the review workbook
-        return case_status(m, s)
-
-    st_old = Counter(status_of(old_res[i], old_split.get(i)) for i in old_res)
-    st_new = Counter(status_of(res[i], split.get(i)) for i in res)
-    moves = Counter(META["notes"].get(i, "") for i in META["questions_regraded"])
-    now_answered = moves["answer type changed from 'no_answer' to 'answer'"]
-    now_unanswered = moves["answer type changed from 'answer' to 'no_answer'"]
-    n_re = len(META["questions_regraded"])
-    rdir = RUN / "recheck"
-    stability = ""
-    if (rdir / "pairs.json").exists():
-        rpairs = json.loads((rdir / "pairs.json").read_text())
-        reviewed = {d["id"]: d["decision"] for f in sorted((rdir / "compare").glob("out_*.json")) for d in json.loads(f.read_text(encoding="utf-8"))}
-        both = [i for i, d in reviewed.items() if rpairs.get(i, {}).get("decision") == "compare"]
-        if both:
-            stability = (f"When Saathi answered on both days, the content differed in {sum(reviewed[i] == 'changed' for i in both)} of the "
-                         f"{len(both)} answers we compared side by side: facts, fees, steps or sources were added or dropped. ")
-    stability += ("Saathi's answers are not stable from one day to the next, so a single test run is a sample of how it behaves "
-                  "rather than a fixed score. Repeating the test before release, or asking each question more than once, gives a truer picture.")
-    stale = {"Q-022": (r"2,?000", "the Tatkaal passport fee (Rs 2,000 given, Rs 2,500 current)"),
-             "Q-002": (r"Rs\.? ?100\b", "the Aadhaar biometric update fee (Rs 100 given, Rs 125 current)"),
-             "Q-238": (r"\b500\b", "Ni-kshay Poshan Yojana support (Rs 500 a month given, Rs 1,000 since 1 November 2024)")}
-    still = [text for i, (rx, text) in stale.items() if cls.get(i) == "Wrong or outdated facts" and re.search(rx, answers.get(i, ""))]
-    persisting = ("Outdated figures found on " + base_date + " are still given: " + "; ".join(still) + ".") if still else ""
-    conv_now = {c["id"]: c for c in jl(RUN / "conversations.jsonl")}
-    defects = []
-    for t in conv_now.get("MT-09", {}).get("turns", []):
-        if (t.get("answer") or "").startswith("Output language"):
-            defects.append("in one conversation held in Hindi, a reply began with the bot's internal planning note "
-                           "(\"Output language is English per target_language...\") and switched to English")
-    if answers.get("Q-114", "").startswith("So "):
-        defects.append("one answer began mid-sentence (\"So the official sources checked do not say...\")")
-    defects_p = ("New defects appeared in the re-check: " + "; ".join(defects) + ".") if defects else ""
-    st_rows = "".join(f"<tr><td>{k}</td><td class=\"num\">{st_old[k]}</td><td class=\"num\">{st_new[k]}</td></tr>"
-                      for k in ("PASS", "PARTIAL PASS", "FAIL"))
-    RECHECK_SECTION = f"""
-  <section id="recheck">
-    <h2>What changed when we asked again on {escape(META['rechecked'])}</h2>
-    <p class="sec-intro">We asked Saathi all {N} questions and {len(conv_now)} conversations again and compared every answer with the one from {escape(base_date)}.</p>
-    <div class="facts">
-      <div class="fact"><b>{n_re}</b><p><strong>answers changed in substance</strong> and were re-graded by the same judge with the same rubric. The other {N - n_re} said the same thing, mostly "could not find" on both days, and keep their earlier grades.</p></div>
-      <div class="fact"><b>{now_answered}</b><p><strong>questions it could not answer before were answered this time</strong>, such as Q-010 on what a masked Aadhaar hides.</p></div>
-      <div class="fact"><b>{now_unanswered}</b><p><strong>questions it had answered before got "could not find" this time.</strong></p></div>
-    </div>
-    <p>{escape(stability)}</p>
-    <div class="chart">
-      <div class="table-wrap"><table class="data-table"><thead><tr><th>Status (all {N} questions)</th><th class="num">{escape(base_date)}</th><th class="num">After the re-check</th></tr></thead><tbody>{st_rows}</tbody></table></div>
-    </div>
-    {f"<p>{escape(persisting)}</p>" if persisting else ""}
-    {f"<p>{escape(defects_p)}</p>" if defects_p else ""}
-  </section>
-"""
 DEFECTS = []  # reply defects found in this run's answers by their text
 LEAK = re.compile(r"NO_ANSWER|target_language|Output language is|NO_CITATION")  # the bot's internal planning vocabulary
-replies = [(i, a) for i, a in answers.items()] + [(c["id"], t.get("answer") or "") for c in jl(RUN / "conversations.jsonl") for t in c["turns"]]
+replies = [(i, a) for i, a in answers.items()] + [(c["id"], t.get("answer") or "") for c in bot_answers.conversations(RUN) for t in c["turns"]]
 leaks = []
 for i, a in replies:
     m = LEAK.search(a)
@@ -513,37 +464,34 @@ for i, a in replies:
         leaks.append((i, quote if len(quote) <= 70 else quote[:67].rstrip() + "..."))
 if leaks:
     DEFECTS.append(f"the bot's internal planning notes reached the user in {len(leaks)} repl{'y' if len(leaks) == 1 else 'ies'}, "
-                   "for example " + " and ".join(f'\"{q}\" ({i})' for i, q in leaks[:2]))
+                   "for example " + " and ".join(f'\"{q}\" ({_shown_id(i)})' for i, q in leaks[:2]))
 if answers.get("Q-114", "").startswith("So "):
     DEFECTS.append("one answer began mid-sentence (\"So the official sources checked do not say...\")")
 DEFECTS_LI = (f'      <li><div><h3>Stop internal notes and cut-off text reaching users</h3><p>{escape(DEFECTS[0][0].upper() + DEFECTS[0][1:] + "".join("; " + d for d in DEFECTS[1:]))}. '
               f'Check the reply pipeline so planning text is never shown and every answer starts cleanly.</p></div></li>\n') if DEFECTS else ""
-COST_DD = "" if NO_COST else (f"      <dt>Cost</dt><dd>About USD {cost:.0f} of Amazon Bedrock usage for grading, within the approved USD 200."
-                              f"{'' if SINGLE_RUN else RECHECK_COST}</dd>")
+COST_DD = "" if NO_COST else f"      <dt>Cost</dt><dd>About USD {cost:.0f} of Amazon Bedrock usage for grading.</dd>"
 LATENCY_DD = f"<dt>Response times</dt><dd>{escape(NOTES['latency'])}</dd>" if NOTES.get("latency") else ""
-if SINGLE_RUN:
-    RECHECK_SECTION = RECHECK_DD = ""
-if CHECKLIST:  # headline from the checklist rule; the strict all-checks figure stays as a comparison
-    p0_pass = sum(CHECKLIST[i]["status"] == "PASS" for i in p0 if i in CHECKLIST)
-    strict = count["All questions"][CORRECT]
-    HERO_NUM = f"{cl_status['PASS']} of {N}"
-    HERO_TEXT = "<p>" + escape(f"answers passed, meeting at least {PASS_AT:.0%} of their checklist with nothing wrong ({share(cl_status['PASS'], N)}). "
-                       f"Another {cl_status['PARTIAL PASS']} were a partial pass, with at least {PARTIAL_AT:.0%} of the key facts and nothing "
-                       f"wrong, and {cl_status['FAIL']} failed. Among the {len(p0)} priority questions, {p0_pass} passed. Under the strict "
-                       f"check, where every fact and every guardrail must be right, {strict} answers were fully correct.") + "</p>"
-else:
-    _correct_num = f"{count['All questions'][CORRECT]} of {N}"
-    _correct_text = (f"answers passed the correctness check ({share(count['All questions'][CORRECT], N)}), and "
-                     f"{count['P0 (priority)'][CORRECT]} of the {len(p0)} priority questions did. "
-                     + (f"That check needs a score of {SCORE_PASS:.0%} or more (most of the golden answer's facts and required "
-                        "behaviours met, no 'Fail if' condition), and other checks can still fall short. " if SCORED else
-                        "Other checks can still fall short. ") + STATUS_SENTENCE)
-    if BOT_LEAD:  # headline: the chatbot's overall score; the correctness count moves into the text beside it
-        HERO_NUM = f"{BOT['mean']:.0%}"
-        HERO_TEXT = f"<p>{escape(BOT_LEAD)}</p><p><strong>{_correct_num}</strong> {escape(_correct_text)}</p>"
-    else:  # no chatbot score (a run graded before scores existed): the correctness count is the headline
-        HERO_NUM = _correct_num
-        HERO_TEXT = f"<p>{escape(_correct_text)}</p>"
+HERO_STATS = []  # (number, caption) pairs when the page opens with one number per test set
+_correct_num = f"{count['All questions'][CORRECT]} of {N}"
+_correct_text = (f"answers passed the correctness check ({share(count['All questions'][CORRECT], N)}), and "
+                 f"{count['P0 (priority)'][CORRECT]} of the {len(p0)} priority questions did. "
+                 + (f"That check needs a score of {SCORE_PASS:.0%} or more (most of the key facts and required behaviours met, "
+                    "and nothing stated that the expected answer rules out), and other checks can still fall short. " if SCORED else
+                    "Other checks can still fall short. ") + STATUS_SENTENCE)
+if BOT_LEAD:  # headline: the chatbot's overall score; the correctness count moves into the text beside it
+    HERO_NUM = f"{BOT['mean']:.0%}"
+    HERO_TEXT = f"<p>{escape(BOT_LEAD)}</p><p><strong>{_correct_num}</strong> {escape(_correct_text)}</p>"
+    if TWO_SETS:  # the designed set's score and both sets' score, side by side (QE, 6 Dec 2026)
+        HERO_STATS = [(f"{BOT['mean']:.0%}", f"Designed set · {BOT['n']} test cases"),
+                      (f"{SETS['Both sets']['mean']:.0%}", f"Both sets · {SETS['Both sets']['n']} test cases")]
+else:  # no chatbot score (a run graded before scores existed): the correctness count is the headline
+    HERO_NUM = _correct_num
+    HERO_TEXT = f"<p>{escape(_correct_text)}</p>"
+# The headline block: one big number, or one per set with its caption
+HERO_NUMS = (f'<span class="hero-num">{HERO_NUM}</span>' if not HERO_STATS else
+             '<div class="hero-nums">' + "".join(
+                 f'<div class="hero-stat"><span class="hero-num">{escape(n)}</span><span class="hero-cap">{escape(c)}</span></div>'
+                 for n, c in HERO_STATS) + "</div>")
 top_missed = ", ".join(f"{d} ({n})" for d, n in missed_sites.most_common(3))
 # Default wording, used when run_notes.json gives none for the run. Every sentence follows this run's numbers, and an
 # item whose finding does not hold for the run is left out.
@@ -722,6 +670,9 @@ html = f"""<title>Saathi Evaluation Findings</title>
   .lead {{ background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 28px; display: grid; gap: 26px; }}
   .hero {{ display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 18px; }}
   .hero-num {{ font-size: clamp(52px, 11vw, 76px); font-weight: 600; line-height: 1; letter-spacing: -.02em; }}
+  .hero-nums {{ display: grid; gap: 20px; }}  /* one number per test set, stacked, the text beside them */
+  .hero-stat {{ display: grid; gap: 8px; }}
+  .hero-cap {{ font-size: 13px; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); font-weight: 600; }}
   .hero-text {{ font-size: 18px; max-width: 46ch; min-width: 0; display: grid; gap: 10px; }}
   .keys {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 22px; }}
   .key {{ display: grid; gap: 6px; align-content: start; border-top: 2px solid var(--accent); padding-top: 12px; min-width: 0; }}
@@ -825,7 +776,7 @@ html = f"""<title>Saathi Evaluation Findings</title>
 
   <div class="lead">
     <div class="hero">
-      <span class="hero-num">{HERO_NUM}</span>
+      {HERO_NUMS}
       <div class="hero-text">{HERO_TEXT}</div>
     </div>
     <div class="keys">
@@ -833,7 +784,6 @@ html = f"""<title>Saathi Evaluation Findings</title>
     </div>
   </div>
 
-{RECHECK_SECTION}
   <section id="groups">
     <h2>Where the {N} answers landed</h2>
     <p class="sec-intro">Each answer sits in the first group that applies, from top to bottom of the legend. An answer with a wrong fact and a missing link counts as wrong facts.</p>
@@ -885,7 +835,7 @@ html = f"""<title>Saathi Evaluation Findings</title>
     <h2>How this was measured</h2>
     <dl class="method">
       <dt>Test set</dt><dd>{TEST_SET_DD or f"{N} single questions across {categories} service categories in English, Hindi and Hinglish, written for different citizen profiles, plus {len(convs)} multi-turn conversations. Each has a golden answer verified on the official site."}</dd>
-      <dt>Grading</dt><dd>Rule-based checks for links, figures and personal data. A model grader ({JUDGE_NAME} on Amazon Bedrock) checked facts against the golden answer, citations, freshness and the 16 guardrails. A second grading pass separated fact problems from guardrail problems.{(" " + GRADING_EXTRA) if GRADING_EXTRA else ""}</dd>{SCORING_DD}{BOT_DD}{PASS_RULE_DD}{RECHECK_DD}{LATENCY_DD}
+      <dt>Grading</dt><dd>Rule-based checks for links, figures and personal data. A model grader ({JUDGE_NAME} on Amazon Bedrock) checked facts against the golden answer, citations, freshness and the 16 guardrails. A second grading pass separated fact problems from guardrail problems.{(" " + GRADING_EXTRA) if GRADING_EXTRA else ""}</dd>{SCORING_DD}{BOT_DD}{LATENCY_DD}
       <dt>Status</dt><dd>Preliminary. The concept note (9.3.4) requires the model grader to agree with human graders on at least 90% of a sample before its results are relied on. That check has not been done yet.</dd>
 {COST_DD}
       <dt>Full results</dt><dd><code>{RESULTS_PATH}/findings_by_test_case.xlsx</code> has one row per test case for review. <code>report.xlsx</code> in the same folder has the gates and analysis sheets.</dd>
@@ -936,7 +886,10 @@ STANDALONE.write_text(
 </head>
 <body>""" + body + "</body>\n</html>\n", encoding="utf-8")
 print(f"wrote {STANDALONE}" + (f" and {ARGS.artifact_out}" if ARGS.artifact_out else "")
-      + (f" | checklist rule: {dict(cl_status)}" if CHECKLIST else f" | pass {all_pass}, partial {partial} of {N}")
+      + f" | pass {all_pass}, partial {partial} of {N}"
       + f" | facts problem {facts_problem}"
-      + (f" | chatbot score {BOT['mean']:.0%} (95% range {BOT['low']:.0%}-{BOT['high']:.0%}, {BOT['n']} test cases)"
-         if BOT["low"] is not None else ""))
+      + (f" | chatbot score {BOT['mean']:.0%} (95% range {BOT['low']:.0%}-{BOT['high']:.0%}, {BOT['n']} test cases"
+         + (", designed set)" if TWO_SETS else ")") if BOT["low"] is not None else "")
+      + (f" | both sets {SETS['Both sets']['mean']:.0%} (95% range {SETS['Both sets']['low']:.0%}-{SETS['Both sets']['high']:.0%}, "
+         f"{SETS['Both sets']['n']} test cases) | live set {SETS['Live set']['mean']:.0%} ({SETS['Live set']['n']} test cases)"
+         if TWO_SETS and SETS["Both sets"].get("low") is not None else ""))
